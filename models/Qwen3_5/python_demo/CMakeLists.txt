@@ -7,6 +7,8 @@ endif()
 
 include_directories(${PROJECT_SOURCE_DIR}/include)
 
+set(LLM_TPU_ROOT "${PROJECT_SOURCE_DIR}/../../..")
+include_directories(${LLM_TPU_ROOT}/support/include)
 include_directories(/opt/sophon/libsophon-current/include)
 link_directories(/opt/sophon/libsophon-current/lib)
 
@@ -15,7 +17,7 @@ find_package(Python 3.10 REQUIRED COMPONENTS Interpreter Development)
 set(pybind11_DIR "$ENV{HOME}/.local/lib/python3.10/site-packages/pybind11/share/cmake/pybind11")
 find_package(pybind11 REQUIRED CONFIG)
 
-pybind11_add_module(chat chat.cpp)
+file(GLOB CPP_FILES ${PROJECT_SOURCE_DIR}/*.cpp)
+pybind11_add_module(chat ${CPP_FILES})
 target_link_libraries(chat PUBLIC bmrt bmlib)
 install(TARGETS chat DESTINATION python)
-

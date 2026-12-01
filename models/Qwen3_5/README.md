@@ -211,6 +211,49 @@ llm_convert.py -m /workspace/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_0.gguf \
 - limitations: greedy decoding only (`--do_sample` is rejected), no
   `--use_history_kv`, no LoRA, batch 1, single device.
 
+### 5. LoRA adapter support
+
+The bmodel can be compiled with LoRA support and then have a PEFT adapter
+loaded at **runtime**, without recompiling. The adapter itself is never given
+to the compiler — compilation only reserves zero-initialized LoRA placeholders
+for each eligible linear layer, and the runtime writes the adapter weights into
+those placeholders.
+
+**Compile** with `--lora_max_rank R` (the maximum LoRA rank the bmodel will
+accept; must be `>=` the adapter's rank). Qwen3.5 is a hybrid linear+full
+attention model whose linear-attention op has no static codegen path, so
+`--dynamic` is also required:
+
+``` shell
+llm_convert.py -m /workspace/Qwen3.5/Qwen3.5-0.8B \
+  -s 2048 --max_input_length 1024 -q w4bf16 --lora_max_rank 16 \
+  -c bm1684x --dynamic --out_dir qwen3.5_lora
+```
+
+**Run** with `-l/--lora <adapter_dir>`, where `<adapter_dir>` is a PEFT adapter
+directory (a `adapter_config.json` + `adapter_model.safetensors` pair):
+
+``` shell
+python3 pipeline.py -m qwen3.5_lora_xxx.bmodel -c config -l /path/to/adapter_dir
+```
+
+Inside the interactive session, `/lora_clear` zeroes the adapter weights
+(back to base-model behavior) and `/lora_load` reloads the adapter given to
+`-l`.
+
+Notes:
+- Adapter weights are matched to bmodel layers by path suffix, so both the base
+  `model.layers.*` naming and the VL `model.language_model.layers.*` naming used
+  by Qwen3.5 checkpoints are accepted — no need to rename the adapter.
+- The adapter's rank must not exceed the compile-time `--lora_max_rank`. Lower
+  ranks are fine.
+- LoRA is skipped for the linear-attention `in_proj_a` layer, which carries a
+  bias that the compiler's LoRA path does not support; standard PEFT adapters do
+  not target this layer, so this does not affect typical adapters.
+- There is **no runtime performance overhead**: FTL/TPS are the same whether or
+  not an adapter is loaded (the LoRA matmuls run alongside the base weights).
+- Only the `python_demo` implements LoRA loading; `cpp_demo` does not.
+
 
 ## OvisOCR2 (GGUF)
 
