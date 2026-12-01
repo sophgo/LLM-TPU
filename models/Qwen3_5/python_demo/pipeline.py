@@ -29,6 +29,15 @@ class Qwen3_5():
         # load model
         self.model = chat.Qwen3_5()
         self.model.init(self.device, args.model_path)
+
+        # lora
+        self.lora_path = getattr(args, 'lora', '') or ''
+        if self.lora_path:
+            if not os.path.exists(self.lora_path):
+                raise FileNotFoundError(f"LoRA path {self.lora_path} does not exist!")
+            print(f"Loading LoRA from {self.lora_path} ...")
+            if not self.model.lora_load(self.lora_path):
+                raise RuntimeError("Failed to load LoRA weights")
         self.processor = AutoProcessor.from_pretrained(args.config_path, trust_remote_code=True)
         self.tokenizer = self.processor.tokenizer
         self.ID_IM_END = self.tokenizer.convert_tokens_to_ids("<|im_end|>")
@@ -639,6 +648,16 @@ class Qwen3_5():
                 self.model.clear_vit_cache()
                 print("ViT image cache cleared.")
                 continue
+            if input_str == "/lora_clear":
+                self.model.lora_clear()
+                continue
+            if input_str == "/lora_load":
+                if not self.lora_path:
+                    print("No LoRA path provided (use -l/--lora).")
+                else:
+                    print(f"Loading LoRA from {self.lora_path} ...")
+                    self.model.lora_load(self.lora_path)
+                continue
 
             # Media files are attached with @path in the question
             input_str, media_paths = extract_media(input_str)
@@ -712,6 +731,8 @@ if __name__ == "__main__":
                         help='Repetition penalty, default 1.05 (1.0 disables)')
     parser.add_argument('--repetition_window', type=int, default=0,
                         help='Sliding window (in tokens) for repetition penalty; <= 0 penalizes the full context')
+    parser.add_argument('-l', '--lora', type=str, default='',
+                        help='Path to PEFT LoRA adapter directory (requires bmodel compiled with --lora_max_rank)')
     # yapf: enable
     args = parser.parse_args()
     main(args)

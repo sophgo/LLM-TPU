@@ -7,6 +7,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "lora.hpp"
 #include "bmruntime_interface.h"
 #include "memory.h"
 #include <algorithm>
@@ -48,7 +49,7 @@ using ArrayInt = py::array_t<int, py::array::c_style | py::array::forcecast>;
 //===------------------------------------------------------------===//
 // Empty Func
 //===------------------------------------------------------------===//
-void empty(bm_handle_t &bm_handle, bm_device_mem_t &mem) {
+void empty(bm_handle_t &bm_handle, const bm_device_mem_t &mem) {
   int value = 0;
   [[maybe_unused]] auto ret = bm_memset_device_ext(bm_handle, &value, 1, mem);
   assert(BM_SUCCESS == ret);
@@ -88,6 +89,8 @@ public:
   std::vector<int> forward_next_mtp(ArrayInt const &position_ids);
   void clear_history();
   void clear_vit_cache();
+  bool lora_load(const std::string &lora_dir);
+  void lora_clear();
 
   std::mt19937 sgen;
   Qwen3_5() : sgen(std::random_device()()) {};
@@ -137,6 +140,10 @@ public:
   int max_pos;
   bool lmhead_with_topk;
   bool has_vit = false;
+  // lora
+  bool use_lora = false;
+  bool do_lora_embedding = false;
+  bool do_lora_lmhead = false;
   bool support_history = false;
   bool prefill_mask = false;
   // Sampling parameters; used only when the bmodel ships a sample_head net
@@ -215,6 +222,7 @@ private:
   const bm_net_info_t *net_lm;
   const bm_net_info_t *net_vit;
   const bm_net_info_t *net_greedy_head, *net_sample_head;
+  const bm_net_info_t *net_embed_lora, *net_embed_cache_lora, *net_lmhead_lora;
   bm_device_mem_t dev_buffer;
   std::vector<bm_device_mem_t> past_key;   // conv state or past key
   std::vector<bm_device_mem_t> past_value; // recurrent state or past value
@@ -322,9 +330,23 @@ void Qwen3_5::init_by_names() {
   } else {
     net_vit = nullptr;
   }
+  // detect lora nets
+  net_embed_lora = nullptr;
+  net_embed_cache_lora = nullptr;
+  net_lmhead_lora = nullptr;
+  if (is_exist("embedding_lora", net_names, num_nets)) {
+    use_lora = true;
+    net_embed_lora = bmrt_get_network_info(p_bmrt, "embedding_lora");
+    net_embed_cache_lora =
+        bmrt_get_network_info(p_bmrt, "embedding_cache_lora");
+    net_lmhead_lora = bmrt_get_network_info(p_bmrt, "lm_head_lora");
+  }
   net_greedy_head = nullptr;
   // embed, lm_head, embedding_cache, and optionally vit
   auto num_extra_nets = has_vit ? 4 : 3;
+  if (use_lora) {
+    num_extra_nets += 3; // 3 lora nets
+  }
   auto num_blocks = num_nets - num_extra_nets;
   if (is_exist("greedy_head", net_names, num_nets)) {
     net_greedy_head = bmrt_get_network_info(p_bmrt, "greedy_head");
@@ -598,6 +620,129 @@ void Qwen3_5::clear_vit_cache() {
   }
   vit_video_cache.clear();
   vit_video_cache_order.clear();
+}
+
+// lora functions
+bool Qwen3_5::lora_load(const std::string &lora_dir) {
+  if (!use_lora) {
+    std::cerr << "Error: bmodel was not compiled with --lora_max_rank; "
+                 "cannot load LoRA weights." << std::endl;
+    return false;
+  }
+  safetensors::dtype lora_type;
+  if (lora_dir.empty()) {
+    std::cerr << "Error: LoRA directory is empty." << std::endl;
+    return false;
+  }
+  if (net_embed_cache->output_dtypes[0] == BM_FLOAT16) {
+    lora_type = safetensors::dtype::kFLOAT16;
+  } else {
+    lora_type = safetensors::dtype::kBFLOAT16;
+  }
+  try {
+    LoraContext loraCtx(lora_dir, lora_type);
+    // Qwen3.5 bmodel uses VL-style naming "model.language_model.layers"
+    // but PEFT adapters (trained on the base text model) use "model.layers".
+    // Normalize coefficient paths so suffix matching in LoraContext works.
+    auto normalizePath = [](const std::string &path) -> std::string {
+      const std::string vlPrefix = "model.language_model.";
+      const std::string basePrefix = "model.";
+      std::string s = path;
+      auto pos = s.find(vlPrefix);
+      if (pos != std::string::npos) {
+        s.replace(pos, vlPrefix.size(), basePrefix);
+      }
+      return s;
+    };
+    // embedding
+    int num_coeff = 0;
+    auto coeff_info =
+        bmrt_get_coeff_info(p_bmrt, net_embed->name, 0, &num_coeff);
+    do_lora_embedding = false;
+    for (int i = 0; i < num_coeff; i++) {
+      auto &coeff = coeff_info[i];
+      if (LoraContext::is_lora_path(coeff.path)) {
+        auto npath = normalizePath(coeff.path);
+        bool ret = loraCtx.load_lora_to_device(npath, bm_handle,
+                                               coeff.device_mem, true);
+        if (ret) {
+          do_lora_embedding = true;
+        }
+      }
+    }
+    // layers
+    for (int i = 0; i < NUM_LAYERS; i++) {
+      num_coeff = 0;
+      coeff_info =
+          bmrt_get_coeff_info(p_bmrt, net_blocks[i]->name, 0, &num_coeff);
+      for (int j = 0; j < num_coeff; j++) {
+        auto &coeff = coeff_info[j];
+        if (LoraContext::is_lora_path(coeff.path)) {
+          auto npath = normalizePath(coeff.path);
+          loraCtx.load_lora_to_device(npath, bm_handle, coeff.device_mem);
+        }
+      }
+    }
+    // lmhead
+    do_lora_lmhead = false;
+    num_coeff = 0;
+    coeff_info = bmrt_get_coeff_info(p_bmrt, net_lm->name, 0, &num_coeff);
+    for (int i = 0; i < num_coeff; i++) {
+      auto &coeff = coeff_info[i];
+      if (LoraContext::is_lora_path(coeff.path)) {
+        auto npath = normalizePath(coeff.path);
+        bool ret = loraCtx.load_lora_to_device(npath, bm_handle,
+                                               coeff.device_mem);
+        if (ret) {
+          do_lora_lmhead = true;
+        }
+      }
+    }
+    loraCtx.check_all_tensors_visited();
+  } catch (const std::exception &e) {
+    std::cerr << "Error: loading LoRA weights: " << e.what() << std::endl;
+    return false;
+  }
+  return true;
+}
+
+void Qwen3_5::lora_clear() {
+  do_lora_embedding = false;
+  do_lora_lmhead = false;
+  int num_lora = 0;
+  int coeff_num = 0;
+  for (int i = 0; i < NUM_LAYERS; i++) {
+    coeff_num = 0;
+    auto coeff_info =
+        bmrt_get_coeff_info(p_bmrt, net_blocks[i]->name, 0, &coeff_num);
+    for (int j = 0; j < coeff_num; j++) {
+      auto &coeff = coeff_info[j];
+      if (LoraContext::is_lora_path(coeff.path)) {
+        empty(bm_handle, coeff.device_mem);
+        num_lora++;
+      }
+    }
+  }
+  // clear embedding lora coeffs
+  coeff_num = 0;
+  auto coeff_info =
+      bmrt_get_coeff_info(p_bmrt, net_embed->name, 0, &coeff_num);
+  for (int j = 0; j < coeff_num; j++) {
+    auto &coeff = coeff_info[j];
+    if (LoraContext::is_lora_path(coeff.path)) {
+      empty(bm_handle, coeff.device_mem);
+    }
+  }
+  // clear lmhead lora coeffs
+  coeff_num = 0;
+  coeff_info = bmrt_get_coeff_info(p_bmrt, net_lm->name, 0, &coeff_num);
+  for (int j = 0; j < coeff_num; j++) {
+    auto &coeff = coeff_info[j];
+    if (LoraContext::is_lora_path(coeff.path)) {
+      empty(bm_handle, coeff.device_mem);
+    }
+  }
+  printf("LoRA cleared (%d block coefficients zeroed)\n", num_lora);
 }
 
 void Qwen3_5::deinit() {
@@ -1554,6 +1699,9 @@ PYBIND11_MODULE(chat, m) {
       .def("forward_next_mtp", &Qwen3_5::forward_next_mtp)
       .def("clear_history", &Qwen3_5::clear_history)
       .def("clear_vit_cache", &Qwen3_5::clear_vit_cache)
+      .def("lora_load", &Qwen3_5::lora_load)
+      .def("lora_clear", &Qwen3_5::lora_clear)
+      .def_readonly("use_lora", &Qwen3_5::use_lora)
       .def("deinit", &Qwen3_5::deinit)
       .def_readwrite("vit_cache_cap", &Qwen3_5::vit_cache_cap)
       .def_readwrite("vit_video_cache_cap", &Qwen3_5::vit_video_cache_cap)
