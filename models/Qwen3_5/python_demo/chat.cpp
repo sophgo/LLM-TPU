@@ -146,6 +146,7 @@ public:
   bool do_lora_lmhead = false;
   bool support_history = false;
   bool prefill_mask = false;
+  bool is_dynamic = false;
   // Sampling parameters; used only when the bmodel ships a sample_head net
   // (compiled with llm_convert.py --do_sample). repeat_penalty < 1 or 1.0
   // disables repetition suppression; a repetition_window > 0 confines the
@@ -208,6 +209,9 @@ public:
   std::unordered_map<std::string, VideoCacheEntry> vit_video_cache;
   std::list<std::string> vit_video_cache_order; // FIFO eviction order
   int vit_video_cache_cap = 4;
+
+  std::vector<int> vit_patch_list;
+  bool vit_dynamic = true;
 
 private:
   bm_handle_t bm_handle;
@@ -448,6 +452,7 @@ void Qwen3_5::init_by_names() {
   }
   prefill_mask =
       net_blocks[FA_INTERVAL - 1]->input_num == (support_history ? 5 : 3);
+  is_dynamic = net_blocks[0]->is_dynamic;
   history_length = 0;
   lmhead_with_topk = net_lm->stages[0].output_shapes[0].dims[1] == 1;
   MAX_INPUT_LENGTH = net_embed->stages[0].input_shapes[0].dims[1];
@@ -457,6 +462,12 @@ void Qwen3_5::init_by_names() {
     MAX_PATCHES = net_vit->stages[0].input_shapes[0].dims[0];
     MAX_PIXELS = MAX_PATCHES * 16 * 16;
     VIT_DIMS = net_vit->stages[0].input_shapes[0].dims[1];
+    vit_dynamic = net_vit->is_dynamic;
+    if (!vit_dynamic) {
+      for (int i = 0; i < net_vit->stage_num; i++) {
+        vit_patch_list.push_back(net_vit->stages[i].input_shapes[0].dims[0]);
+      }
+    }
   } else {
     MAX_PATCHES = 0;
     MAX_PIXELS = 0;
@@ -881,8 +892,13 @@ void Qwen3_5::forward_embed(ArrayInt const &tokens) {
                           real_len * sizeof(int));
     net_launch(net_embed, in_tensors, out_tensors);
     int offset = i * HIDDEN_SIZE * sizeof(uint16_t);
-    d2d(dev_buffer, out_tensors[0].device_mem, offset,
-        real_len * HIDDEN_SIZE * sizeof(uint16_t));
+    if (is_dynamic) {
+      d2d(dev_buffer, out_tensors[0].device_mem, offset,
+          real_len * HIDDEN_SIZE * sizeof(uint16_t));
+    } else {
+      d2d(dev_buffer, out_tensors[0].device_mem, offset,
+          bm_mem_get_device_size(out_tensors[0].device_mem));
+    }
   }
 }
 
@@ -929,10 +945,20 @@ void Qwen3_5::forward_vit(ArrayFloat const &pixel_values,
   }
 
   // ===== cache MISS: run the ViT net as usual =====
-  empty_net(bm_handle, net_vit);
+  int stage = 0;
+  if (!vit_dynamic) {
+    for (stage = 0; stage < net_vit->stage_num; stage++) {
+      if (hw > vit_patch_list[stage]) {
+        break;
+      }
+    }
+    stage = std::max(0, stage - 1);
+    assert(hw <= vit_patch_list[0]);
+  }
+  empty_net(bm_handle, net_vit, stage);
   std::vector<bm_tensor_t> in_tensors;
   std::vector<bm_tensor_t> out_tensors;
-  init_tensors(net_vit, in_tensors, out_tensors);
+  init_tensors(net_vit, in_tensors, out_tensors, stage);
   bm_memcpy_s2d_partial(bm_handle, in_tensors[0].device_mem,
                         (void *)p_pixel_values.ptr, num_pixels * sizeof(float));
   bm_memcpy_s2d_partial(bm_handle, in_tensors[1].device_mem,
@@ -943,10 +969,21 @@ void Qwen3_5::forward_vit(ArrayFloat const &pixel_values,
   bm_memcpy_s2d_partial(bm_handle, in_tensors[3].device_mem,
                         (void *)p_pos_weight.ptr,
                         pos_weight.size() * sizeof(float));
-  in_tensors[0].shape.dims[0] = hw;
-  in_tensors[1].shape.dims[0] = hw;
-  in_tensors[2].shape.dims[0] = hw;
-  in_tensors[3].shape.dims[0] = hw;
+  if (vit_dynamic) {
+    in_tensors[0].shape.dims[0] = hw;
+    in_tensors[1].shape.dims[0] = hw;
+    in_tensors[2].shape.dims[0] = hw;
+    in_tensors[3].shape.dims[0] = hw;
+  } else {
+    const int patches = vit_patch_list[stage];
+    std::vector<float> attention_mask(patches * patches, -10000.0f);
+    for (int i = 0; i < hw; i++) {
+      auto row_begin = attention_mask.begin() + i * patches;
+      std::fill(row_begin, row_begin + hw, 0.0f);
+    }
+    bm_memcpy_s2d(bm_handle, in_tensors[4].device_mem,
+                  (void *)attention_mask.data());
+  }
   net_launch(net_vit, in_tensors, out_tensors);
 
   // place the freshly computed image embeddings into dev_buffer (as before)
@@ -1055,10 +1092,20 @@ void Qwen3_5::forward_vit_video(ArrayFloat const &pixel_values,
     }
   }
   for (int i = 0; i < num_frames; ++i) {
-    empty_net(bm_handle, net_vit);
+    int stage = 0;
+    if (!vit_dynamic) {
+      for (stage = 0; stage < net_vit->stage_num; stage++) {
+        if (hw > vit_patch_list[stage]) {
+          break;
+        }
+      }
+      stage = std::max(0, stage - 1);
+      assert(hw <= vit_patch_list[0]);
+    }
+    empty_net(bm_handle, net_vit, stage);
     std::vector<bm_tensor_t> in_tensors;
     std::vector<bm_tensor_t> out_tensors;
-    init_tensors(net_vit, in_tensors, out_tensors);
+    init_tensors(net_vit, in_tensors, out_tensors, stage);
     bm_memcpy_s2d_partial(bm_handle, in_tensors[0].device_mem,
                           (void *)(pixels + (size_t)i * num_pixels),
                           num_pixels * sizeof(float));
@@ -1070,10 +1117,21 @@ void Qwen3_5::forward_vit_video(ArrayFloat const &pixel_values,
     bm_memcpy_s2d_partial(bm_handle, in_tensors[3].device_mem,
                           (void *)p_pos_weight.ptr,
                           pos_weight.size() * sizeof(float));
-    in_tensors[0].shape.dims[0] = hw;
-    in_tensors[1].shape.dims[0] = hw;
-    in_tensors[2].shape.dims[0] = hw;
-    in_tensors[3].shape.dims[0] = hw;
+    if (vit_dynamic) {
+      in_tensors[0].shape.dims[0] = hw;
+      in_tensors[1].shape.dims[0] = hw;
+      in_tensors[2].shape.dims[0] = hw;
+      in_tensors[3].shape.dims[0] = hw;
+    } else {
+      const int patches = vit_patch_list[stage];
+      std::vector<float> attention_mask(patches * patches, -10000.0f);
+      for (int i = 0; i < hw; i++) {
+        auto row_begin = attention_mask.begin() + i * patches;
+        std::fill(row_begin, row_begin + hw, 0.0f);
+      }
+      bm_memcpy_s2d(bm_handle, in_tensors[4].device_mem,
+                    (void *)attention_mask.data());
+    }
     net_launch(net_vit, in_tensors, out_tensors);
 
     int dst_offset = p_vit_offsets[i] * HIDDEN_SIZE * sizeof(uint16_t);
@@ -1268,17 +1326,29 @@ int Qwen3_5::forward_first(ArrayInt const &position_ids) {
   auto p_ids = static_cast<int *>(p_position_ids.ptr);
   std::vector<int> position_ids_pad;
   std::vector<uint16_t> attention_mask;
+  const int prefill_len = is_dynamic ? token_length : MAX_INPUT_LENGTH;
   if (prefill_mask) {
-    attention_mask.resize(token_length * token_length, mask_value);
+    attention_mask.resize((size_t)prefill_len * prefill_len, mask_value);
     for (int i = 0; i < token_length; i++) {
       for (int j = 0; j <= i; j++) {
-        attention_mask[i * token_length + j] = 0;
+        attention_mask[(size_t)i * prefill_len + j] = 0;
       }
     }
   }
   position_ids_pad.assign(3 * token_length, 0);
   assert((int)position_ids.size() == token_length * 3);
   std::copy(p_ids, p_ids + token_length * 3, position_ids_pad.begin());
+  std::vector<int> position_ids_net;
+  if (is_dynamic) {
+    position_ids_net = position_ids_pad;
+  } else {
+    position_ids_net.assign(3 * prefill_len, 0);
+    for (int i = 0; i < 3; i++) {
+      std::copy(position_ids_pad.begin() + (size_t)i * token_length,
+                position_ids_pad.begin() + (size_t)(i + 1) * token_length,
+                position_ids_net.begin() + (size_t)i * prefill_len);
+    }
+  }
 
   auto out_mem = dev_buffer;
   empty_net(bm_handle, net_blocks[0]);
@@ -1288,22 +1358,29 @@ int Qwen3_5::forward_first(ArrayInt const &position_ids) {
     init_tensors(net_blocks[idx], in_tensors, out_tensors);
     out_tensors[0].device_mem = out_mem;
     d2d(in_tensors[0].device_mem, out_mem, 0,
-        token_length * HIDDEN_SIZE * sizeof(uint16_t));
+        is_dynamic ? token_length * HIDDEN_SIZE * sizeof(uint16_t)
+                   : bm_mem_get_device_size(in_tensors[0].device_mem));
     if (is_FA(idx)) {
       bm_memcpy_s2d_partial(bm_handle, in_tensors[1].device_mem,
-                            (void *)position_ids_pad.data(),
-                            token_length * 3 * sizeof(int));
+                            (void *)position_ids_net.data(),
+                            prefill_len * 3 * sizeof(int));
       if (prefill_mask) {
-        bm_memcpy_s2d_partial(bm_handle, in_tensors[2].device_mem,
-                              (void *)attention_mask.data(),
-                              token_length * token_length * sizeof(uint16_t));
-        in_tensors[2].shape.dims[2] = token_length;
-        in_tensors[2].shape.dims[3] = token_length;
+        bm_memcpy_s2d_partial(
+            bm_handle, in_tensors[2].device_mem, (void *)attention_mask.data(),
+            (size_t)prefill_len * prefill_len * sizeof(uint16_t));
+        if (is_dynamic) {
+          in_tensors[2].shape.dims[2] = token_length;
+          in_tensors[2].shape.dims[3] = token_length;
+        }
       }
-      in_tensors[0].shape.dims[1] = token_length;
-      in_tensors[1].shape.dims[1] = token_length;
+      if (is_dynamic) {
+        in_tensors[0].shape.dims[1] = token_length;
+        in_tensors[1].shape.dims[1] = token_length;
+      }
     } else {
-      in_tensors[0].shape.dims[1] = token_length;
+      if (is_dynamic) {
+        in_tensors[0].shape.dims[1] = token_length;
+      }
       empty(bm_handle, in_tensors[1].device_mem); // recurrent state
     }
 

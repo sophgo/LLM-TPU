@@ -147,7 +147,21 @@ a warning ("This model is LLM-only (no vit); image/video input is not supported.
 Falling back to plain-text inference.") and runs the text portion of the prompt
 as usual, instead of aborting.
 
-### 3. Multi-image batched VQA with ViT output caching
+### 3. Multi-resolution ViT
+
+Supports multi-resolution ViT to improve vision latency across image sizes. Usage:
+
+``` shell
+llm_convert.py -m /workspace/Qwen3.5/Qwen3.5-2B-int4-AutoRound -s 2048 \
+  --max_input_length 1024 --max_pixels 768,768+384,384 \
+  --quantize w4bf16 -c bm1684x --out_dir qwen3.5_2b_multi
+```
+
+`--max_pixels`: multiple resolutions joined by `+`. Recommend 2x reduction each step; the
+largest preferably within `768,768`. Both `python_demo` and `cpp_demo` select the stage
+automatically. `--input_length_list` is not supported for Qwen3.5; use `--max_input_length`.
+
+### 4. Multi-image batched VQA with ViT output caching
 
 A common scenario is to run multiple VQA turns over the **same group of images**
 (or the same video) with different text questions. Re-running the vision tower
@@ -186,7 +200,7 @@ Notes:
   (FIFO eviction each). Set `model.vit_cache_cap = 0` /
   `model.vit_video_cache_cap = 0` to disable either at runtime.
 
-### 4. MTP speculative decoding (Qwen3.5 MTP checkpoints)
+### 5. MTP speculative decoding (Qwen3.5 MTP checkpoints)
 
 Qwen3.5 checkpoints that ship the MTP (multi-token prediction / NextN) draft
 head — e.g. the `Qwen3.5-4B-MTP-GGUF` release, or any HF checkpoint with
@@ -211,7 +225,7 @@ llm_convert.py -m /workspace/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_0.gguf \
 - limitations: greedy decoding only (`--do_sample` is rejected), no
   `--use_history_kv`, no LoRA, batch 1, single device.
 
-### 5. LoRA adapter support
+### 6. LoRA adapter support
 
 The bmodel can be compiled with LoRA support and then have a PEFT adapter
 loaded at **runtime**, without recompiling. The adapter itself is never given

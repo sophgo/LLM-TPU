@@ -108,6 +108,8 @@ public:
   std::unordered_map<std::string, VideoCacheEntry> vit_video_cache;
   std::list<std::string> vit_video_cache_order; // FIFO eviction order
   int vit_video_cache_cap = 4;
+  std::vector<int> vit_patch_list;
+  bool vit_dynamic = true;
   bool do_sample = false;
   // generation
   std::vector<std::string> stop_strings;

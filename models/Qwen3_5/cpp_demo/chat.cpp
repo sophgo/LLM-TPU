@@ -281,6 +281,13 @@ void Qwen3_5::init_by_names() {
     MAX_PATCHES = net_vit->stages[0].input_shapes[0].dims[0];
     MAX_PIXELS = MAX_PATCHES * 16 * 16;
     VIT_DIMS = net_vit->stages[0].input_shapes[0].dims[1];
+    vit_dynamic = net_vit->is_dynamic;
+    if (!vit_dynamic) {
+      // static multi-res: one stage per --max_pixels entry, sorted desc
+      for (int i = 0; i < net_vit->stage_num; i++) {
+        vit_patch_list.push_back(net_vit->stages[i].input_shapes[0].dims[0]);
+      }
+    }
   } else {
     MAX_PATCHES = 0;
     MAX_PIXELS = 0;
@@ -498,10 +505,20 @@ void Qwen3_5::forward_vit(const float *pixel_values,
   }
 
   // ===== cache MISS: run the ViT net as usual =====
-  empty_net(bm_handle, net_vit);
+  int stage = 0;
+  if (!vit_dynamic) {
+    for (stage = 0; stage < net_vit->stage_num; stage++) {
+      if (hw > vit_patch_list[stage]) {
+        break;
+      }
+    }
+    stage = std::max(0, stage - 1);
+    assert(hw <= vit_patch_list[0]);
+  }
+  empty_net(bm_handle, net_vit, stage);
   std::vector<bm_tensor_t> in_tensors;
   std::vector<bm_tensor_t> out_tensors;
-  init_tensors(net_vit, in_tensors, out_tensors);
+  init_tensors(net_vit, in_tensors, out_tensors, stage);
   bm_memcpy_s2d_partial(bm_handle, in_tensors[0].device_mem,
                         (void *)pixel_values, num_pixels * sizeof(float));
   bm_memcpy_s2d_partial(bm_handle, in_tensors[1].device_mem,
@@ -512,10 +529,21 @@ void Qwen3_5::forward_vit(const float *pixel_values,
   bm_memcpy_s2d_partial(bm_handle, in_tensors[3].device_mem,
                         (void *)p_pos_weight,
                         pos_weight.size() * sizeof(float));
-  in_tensors[0].shape.dims[0] = hw;
-  in_tensors[1].shape.dims[0] = hw;
-  in_tensors[2].shape.dims[0] = hw;
-  in_tensors[3].shape.dims[0] = hw;
+  if (vit_dynamic) {
+    in_tensors[0].shape.dims[0] = hw;
+    in_tensors[1].shape.dims[0] = hw;
+    in_tensors[2].shape.dims[0] = hw;
+    in_tensors[3].shape.dims[0] = hw;
+  } else {
+    const int patches = vit_patch_list[stage];
+    std::vector<float> attention_mask(patches * patches, -10000.0f);
+    for (int i = 0; i < hw; i++) {
+      auto row_begin = attention_mask.begin() + i * patches;
+      std::fill(row_begin, row_begin + hw, 0.0f);
+    }
+    bm_memcpy_s2d(bm_handle, in_tensors[4].device_mem,
+                  (void *)attention_mask.data());
+  }
   net_launch(net_vit, in_tensors, out_tensors);
 
   // place the freshly computed image embeddings into dev_buffer (as before)
@@ -627,10 +655,20 @@ void Qwen3_5::forward_vit_video(const float *pixel_values,
     }
   }
   for (int i = 0; i < num_frames; ++i) {
-    empty_net(bm_handle, net_vit);
+    int stage = 0;
+    if (!vit_dynamic) {
+      for (stage = 0; stage < net_vit->stage_num; stage++) {
+        if (hw > vit_patch_list[stage]) {
+          break;
+        }
+      }
+      stage = std::max(0, stage - 1);
+      assert(hw <= vit_patch_list[0]);
+    }
+    empty_net(bm_handle, net_vit, stage);
     std::vector<bm_tensor_t> in_tensors;
     std::vector<bm_tensor_t> out_tensors;
-    init_tensors(net_vit, in_tensors, out_tensors);
+    init_tensors(net_vit, in_tensors, out_tensors, stage);
     bm_memcpy_s2d_partial(bm_handle, in_tensors[0].device_mem,
                           (void *)(pixel_values + (size_t)i * num_pixels),
                           num_pixels * sizeof(float));
@@ -642,10 +680,21 @@ void Qwen3_5::forward_vit_video(const float *pixel_values,
     bm_memcpy_s2d_partial(bm_handle, in_tensors[3].device_mem,
                           (void *)p_pos_weight,
                           pos_weight.size() * sizeof(float));
-    in_tensors[0].shape.dims[0] = hw;
-    in_tensors[1].shape.dims[0] = hw;
-    in_tensors[2].shape.dims[0] = hw;
-    in_tensors[3].shape.dims[0] = hw;
+    if (vit_dynamic) {
+      in_tensors[0].shape.dims[0] = hw;
+      in_tensors[1].shape.dims[0] = hw;
+      in_tensors[2].shape.dims[0] = hw;
+      in_tensors[3].shape.dims[0] = hw;
+    } else {
+      const int patches = vit_patch_list[stage];
+      std::vector<float> attention_mask(patches * patches, -10000.0f);
+      for (int i = 0; i < hw; i++) {
+        auto row_begin = attention_mask.begin() + i * patches;
+        std::fill(row_begin, row_begin + hw, 0.0f);
+      }
+      bm_memcpy_s2d(bm_handle, in_tensors[4].device_mem,
+                    (void *)attention_mask.data());
+    }
     net_launch(net_vit, in_tensors, out_tensors);
 
     int dst_offset = p_vit_offsets[i] * HIDDEN_SIZE * sizeof(uint16_t);

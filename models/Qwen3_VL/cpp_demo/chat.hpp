@@ -85,6 +85,8 @@ public:
   bool vit_run = false;
   int num_deepstack;
   std::vector<int> visited_tokens;
+  std::vector<int> vit_patch_list;
+  std::vector<int> input_length_list;
   bool do_sample = false;
   int repetition_window = 64; // sliding window for repetition penalty
   // generation

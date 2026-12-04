@@ -155,6 +155,25 @@ cd build && cmake .. && make && cp *cpython* .. && cd ..
 python3 pipeline.py -m xxxx.bmodel -c ../config 
 ```
 
+### 3. Support for multi-resolution ViT and multi-stage prefill
+
+Supports multi-resolution ViT and multi-stage prefill to improve prefill performance across
+scenarios. Usage:
+
+``` shell
+llm_convert.py -m /workspace/Qwen3-VL-2B-Instruct-W4A16 -s 2048 \
+  --input_length_list 1024+512+256+128 --quantize w4bf16 -c bm1688 \
+  --max_pixels 768,768+384,768+384,384 --do_sample --out_dir qwen3vl_2b_multi
+```
+
+1) `--input_length_list`: multiple prefill lengths joined by `+`. Recommend 2x reduction each
+   step; the largest must not exceed `-s`.
+2) `--max_pixels`: multiple resolutions joined by `+`. Recommend 2x reduction each step; the
+   largest preferably within `768,768`.
+
+Both `python_demo` and `cpp_demo` select the stage automatically. Do not combine
+`--input_length_list` with `--dynamic`, `--max_input_length`, or `--use_history_kv`.
+
 ## FAQ
 
 #### How to configure a python3.10 environment on SoC?
