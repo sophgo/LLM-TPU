@@ -649,7 +649,7 @@ int MiniCPM5::forward_next() {
   net_launch(net_embed_cache);
 
   // blocks
-  int token_offset = (token_length - 1) * kv_bytes;
+  int token_offset = (history_length - 1) * kv_bytes;
   for (int idx = 0; idx < NUM_LAYERS; idx++) {
     net_launch_decode(idx, token_offset, out_mem, &position_id, attention_mask);
     out_mem = net_blocks_cache[idx]->stages[0].output_mems[0];
