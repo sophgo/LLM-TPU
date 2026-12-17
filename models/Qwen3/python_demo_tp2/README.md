@@ -72,7 +72,10 @@ cd build && cmake .. && make && cp *cpython* .. && cd ..
 
 * python demo
 
+By default, a tensor-parallel cascade net waits until both chips finish. Set `BMRT_CASCADE_ASYNC=1` so the launch returns without waiting, matching single-chip demos:
+
 ``` shell
+export BMRT_CASCADE_ASYNC=1
 python3 pipeline.py -m qwen_xxx.bmodel -c ../config -d 0,1
 ```
 model is the actual storage path of the bmodel; config is the configuration file generated when compiling the model; `-d/--devid` specifies the two devices that hold the model (default `0,1`).
@@ -80,11 +83,13 @@ model is the actual storage path of the bmodel; config is the configuration file
 * Programmatic (non-interactive) mode: specify a one-shot question with `-p/--prompt`; the program runs one inference and exits.
 
 ``` shell
+export BMRT_CASCADE_ASYNC=1
 python3 pipeline.py -m qwen_xxx.bmodel -c ../config -d 0,1 -p "你好，请简单介绍一下你自己。"
 ```
 
 A standalone C++ test without Python is also built (`tp2_test`); it takes a bmodel and a file of token ids:
 
 ``` shell
+export BMRT_CASCADE_ASYNC=1
 ./build/tp2_test qwen_xxx.bmodel tokens.txt
 ```
