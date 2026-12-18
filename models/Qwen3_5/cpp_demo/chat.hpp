@@ -64,6 +64,8 @@ private:
                   int size = 0);
   void init_by_names();
   int select_decode_stage();
+  bm_device_mem_t decode_hidden(bm_device_mem_t hidden, const int *position_ids);
+  bm_device_mem_t static_prefill(const int *position_ids);
   int forward_first_with_kv(ArrayInt const &position_ids);
   int generate(bm_device_mem_t &logits_mem);
   int greedy_search(bm_device_mem_t &logits_mem);

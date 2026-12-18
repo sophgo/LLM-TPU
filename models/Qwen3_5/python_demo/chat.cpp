@@ -17,6 +17,7 @@
 #include <getopt.h>
 #include <inttypes.h>
 #include <iostream>
+#include <stdexcept>
 #include <list>
 #include <numeric>
 #include <pybind11/iostream.h>
@@ -107,6 +108,8 @@ private:
                   int size = 0);
   void init_by_names();
   int select_decode_stage();
+  bm_device_mem_t static_prefill(const int *position_ids);
+  bm_device_mem_t decode_hidden(bm_device_mem_t hidden, const int *position_ids);
   int forward_first_with_kv(ArrayInt const &position_ids);
   int generate(bm_device_mem_t &logits_mem);
   void lm_head_rows(bm_device_mem_t hidden_mem, int rows, int *out_tokens);
@@ -282,6 +285,12 @@ void Qwen3_5::net_launch_decode(int idx, int kv_offset,
   bm_memcpy_s2d(bm_handle, in_tensors[1].device_mem, (void *)pos_id);
   bm_memcpy_s2d(bm_handle, in_tensors[2].device_mem,
                 (void *)attention_mask.data());
+  // All decode stages read the same cache, even with separate stage buffers.
+  const size_t cache_bytes = (size_t)in_tensors[3].shape.dims[1] * KV_BYTES;
+  in_tensors[3].device_mem = bm_mem_from_device(
+      past_key[idx].u.device.device_addr, cache_bytes);
+  in_tensors[4].device_mem = bm_mem_from_device(
+      past_value[idx].u.device.device_addr, cache_bytes);
   out_tensors[1].device_mem = bm_mem_from_device(
       past_key[idx].u.device.device_addr + kv_offset, KV_BYTES);
   out_tensors[2].device_mem = bm_mem_from_device(
@@ -450,8 +459,7 @@ void Qwen3_5::init_by_names() {
     std::cerr << "Supported dtype are 'BM_FLOAT16' or 'BM_BFLOAT16'\n";
     throw std::runtime_error("Invalid attention dtype");
   }
-  prefill_mask =
-      net_blocks[FA_INTERVAL - 1]->input_num == (support_history ? 5 : 3);
+  prefill_mask = net_blocks[FA_INTERVAL - 1]->input_num == 3;
   is_dynamic = net_blocks[0]->is_dynamic;
   history_length = 0;
   lmhead_with_topk = net_lm->stages[0].output_shapes[0].dims[1] == 1;
@@ -576,8 +584,12 @@ void Qwen3_5::init(int dev_id, std::string model_path) {
     status = bm_malloc_device_byte(bm_handle, &dev_buffer, buffer_size);
     assert(BM_SUCCESS == status);
   } else {
-    // for history, we need a big buffer to store long input
-    auto buffer_size = SEQLEN * HIDDEN_SIZE * sizeof(uint16_t);
+    // Static embedding also writes the padded rows of the last chunk.
+    size_t rows = SEQLEN;
+    if (!is_dynamic) {
+      rows = (rows + MAX_INPUT_LENGTH - 1) / MAX_INPUT_LENGTH * MAX_INPUT_LENGTH;
+    }
+    auto buffer_size = rows * HIDDEN_SIZE * sizeof(uint16_t);
     status = bm_malloc_device_byte(bm_handle, &dev_buffer, buffer_size);
     assert(BM_SUCCESS == status);
   }
@@ -869,6 +881,13 @@ void Qwen3_5::set_sampling_params() {
 }
 
 void Qwen3_5::forward_embed(ArrayInt const &tokens) {
+  if (!is_dynamic && (support_history || prefill_mask) && !support_mtp) {
+    const int cached = support_history ? std::max(0, history_length - 1) : 0;
+    if (tokens.size() <= 0 || tokens.size() >= SEQLEN - cached ||
+        (!support_history && tokens.size() > MAX_INPUT_LENGTH)) {
+      throw std::invalid_argument("Invalid static prompt length or context full");
+    }
+  }
   token_length = tokens.size();
   assert(token_length <= SEQLEN);
   auto p_buffer = tokens.request();
@@ -891,14 +910,10 @@ void Qwen3_5::forward_embed(ArrayInt const &tokens) {
                           (void *)(visited_tokens.data() + i),
                           real_len * sizeof(int));
     net_launch(net_embed, in_tensors, out_tensors);
-    int offset = i * HIDDEN_SIZE * sizeof(uint16_t);
-    if (is_dynamic) {
-      d2d(dev_buffer, out_tensors[0].device_mem, offset,
-          real_len * HIDDEN_SIZE * sizeof(uint16_t));
-    } else {
-      d2d(dev_buffer, out_tensors[0].device_mem, offset,
-          bm_mem_get_device_size(out_tensors[0].device_mem));
-    }
+    const int offset = i * HIDDEN_SIZE * sizeof(uint16_t);
+    const int rows = is_dynamic ? real_len : MAX_INPUT_LENGTH;
+    d2d(dev_buffer, out_tensors[0].device_mem, offset,
+        rows * HIDDEN_SIZE * sizeof(uint16_t));
   }
 }
 
@@ -1318,7 +1333,152 @@ void Qwen3_5::mtp_prefill(const int *pos_ids, int max_pos, int n) {
   mtp_make_drafts(draft, max_pos + 1, n);
 }
 
+// The pending token is included in history_length but not in the cache.
+bm_device_mem_t Qwen3_5::decode_hidden(bm_device_mem_t hidden,
+                                       const int *position_ids) {
+  const int stage = select_decode_stage();
+  const int capacity = decode_stage_len.at(stage);
+  const int cached = history_length - 1;
+  if (cached < 0 || cached >= capacity) {
+    throw std::runtime_error("Invalid decode cache offset");
+  }
+  std::vector<uint16_t> mask(capacity + 1, 0);
+  std::fill(mask.begin() + cached, mask.begin() + capacity, mask_value);
+  std::vector<bm_tensor_t> inputs, outputs;
+  for (int i = 0; i < NUM_LAYERS; ++i) {
+    auto *net = net_blocks_cache[i];
+    if (is_FA(i)) {
+      net_launch_decode(i, cached * KV_BYTES, hidden, position_ids, mask,
+                        stage);
+      hidden = net->stages[stage].output_mems[0];
+    } else {
+      init_tensors(net, inputs, outputs);
+      inputs[0].device_mem = hidden;
+      net_launch(net, inputs, outputs);
+      hidden = outputs[0].device_mem;
+      if (outputs.size() > 1 && outputs[1].device_mem.u.device.device_addr !=
+                                    past_key[i].u.device.device_addr) {
+        d2d(past_key[i], outputs[1].device_mem);
+      }
+    }
+  }
+  return hidden;
+}
+
+bm_device_mem_t Qwen3_5::static_prefill(const int *position_ids) {
+  const int cached = support_history ? std::max(0, history_length - 1) : 0;
+  if (token_length <= 0 || token_length >= SEQLEN - cached) {
+    throw std::runtime_error("Invalid static prefill length");
+  }
+  const size_t row_bytes = HIDDEN_SIZE * sizeof(uint16_t);
+  auto *first = net_blocks.front();
+  std::vector<bm_tensor_t> inputs, outputs;
+  int count = 0;
+  for (int start = 0; start < token_length; start += count) {
+    count = std::min(token_length - start, MAX_INPUT_LENGTH);
+    const int past = cached + start;
+    int len = 0;
+    for (int s = 0; s < first->stage_num; ++s) {
+      const int n = first->stages[s].input_shapes[0].dims[1];
+      if (n >= count && (!len || n < len)) {
+        len = n;
+      }
+    }
+    if (!len || len > MAX_INPUT_LENGTH) {
+      throw std::runtime_error("No static prefill stage covers the input");
+    }
+    std::vector<int> pos(3 * len, 0);
+    for (int r = 0; r < 3; ++r) {
+      std::copy_n(position_ids + r * token_length + start, count,
+                  pos.data() + r * len);
+    }
+    const int capacity = past ? SEQLEN : 0;
+    const size_t width = capacity + len;
+    std::vector<uint16_t> mask(len * width, mask_value);
+    for (int r = 0; r < count; ++r) {
+      auto row = mask.data() + r * width;
+      std::fill_n(row, past, 0);
+      std::fill(row + capacity, row + capacity + r + 1, 0);
+    }
+    for (int i = 0; i < NUM_LAYERS; ++i) {
+      const bool fa = is_FA(i);
+      auto *net = fa && past ? net_blocks_kv[i] : net_blocks[i];
+      if (!net || (!fa && net->input_num != (support_history ? 3 : 2))) {
+        throw std::runtime_error(
+            "Missing or incompatible static prefill block");
+      }
+      // Stage order is local to the network, not a cross-network ABI.
+      int s = 0;
+      while (s < net->stage_num &&
+             net->stages[s].input_shapes[0].dims[1] != len) {
+        ++s;
+      }
+      if (s == net->stage_num) {
+        throw std::runtime_error("Missing matching static prefill stage");
+      }
+      init_tensors(net, inputs, outputs, s);
+      auto &input = inputs[0].device_mem;
+      // Finish the previous layer's cache copies before reusing shared stage memory.
+      if (bm_thread_sync(bm_handle) != BM_SUCCESS) {
+        throw std::runtime_error("Failed to synchronize static prefill inputs");
+      }
+      bm_memcpy_d2d_byte(bm_handle, input, 0, dev_buffer,
+                         (i == 0 ? start : 0) * row_bytes, len * row_bytes);
+      outputs[0].device_mem = dev_buffer;
+      if (fa) {
+        if (net->input_num != (past ? 5 : 3) ||
+            inputs[2].shape.dims[3] != static_cast<int>(width) ||
+            (past && inputs[3].shape.dims[1] != capacity)) {
+          throw std::runtime_error("Invalid static FA mask or history shape");
+        }
+        bm_memcpy_s2d_partial(bm_handle, inputs[1].device_mem, pos.data(),
+                              pos.size() * sizeof(int));
+        bm_memcpy_s2d_partial(bm_handle, inputs[2].device_mem, mask.data(),
+                              mask.size() * sizeof(uint16_t));
+        if (past) {
+          inputs[3].device_mem = past_key[i];
+          inputs[4].device_mem = past_value[i];
+        }
+      } else if (past) {
+        d2d(inputs[1].device_mem, past_value[i]);
+        d2d(inputs[2].device_mem, past_key[i]);
+      } else {
+        empty(bm_handle, inputs[1].device_mem);
+        if (support_history) {
+          empty(bm_handle, inputs[2].device_mem);
+        }
+      }
+      net_launch(net, inputs, outputs);
+      if (fa) {
+        bm_memcpy_d2d_byte(bm_handle, past_key[i], past * KV_BYTES,
+                           outputs[1].device_mem, 0, count * KV_BYTES);
+        bm_memcpy_d2d_byte(bm_handle, past_value[i], past * KV_BYTES,
+                           outputs[2].device_mem, 0, count * KV_BYTES);
+      } else {
+        d2d(past_key[i], outputs[1].device_mem);
+        d2d(past_value[i], inputs[1].device_mem);
+      }
+    }
+  }
+  history_length = cached + token_length + 1;
+  return bm_mem_from_device(dev_buffer.u.device.device_addr + (count - 1) * row_bytes,
+                            row_bytes);
+}
+
 int Qwen3_5::forward_first(ArrayInt const &position_ids) {
+  if (!is_dynamic && !support_mtp && (support_history || prefill_mask)) {
+    if (position_ids.size() != 3 * token_length) {
+      throw std::invalid_argument("Expected three position IDs per token");
+    }
+    auto hidden = static_prefill(position_ids.data());
+    std::vector<bm_tensor_t> inputs, outputs;
+    init_tensors(net_lm, inputs, outputs);
+    inputs[0].device_mem = hidden;
+    net_launch(net_lm, inputs, outputs);
+    int token = generate(outputs[0].device_mem);
+    visited_tokens[token_length++] = token;
+    return token;
+  }
   if (support_history) {
     return forward_first_with_kv(position_ids);
   }
@@ -1552,13 +1712,6 @@ int Qwen3_5::select_decode_stage() {
 }
 
 int Qwen3_5::forward_next(ArrayInt const &position_ids) {
-  int stage = select_decode_stage();
-  int real_len = decode_stage_len.empty() ? SEQLEN : decode_stage_len[stage];
-
-  mask_scratch.assign(real_len + 1, 0);
-  for (int i = history_length - 1; i < real_len; i++) {
-    mask_scratch[i] = mask_value;
-  }
   assert(position_ids.size() == 3);
   auto p_position_ids = position_ids.request();
   auto p_ids = static_cast<int *>(p_position_ids.ptr);
@@ -1569,24 +1722,7 @@ int Qwen3_5::forward_next(ArrayInt const &position_ids) {
   int token = visited_tokens[token_length - 1];
   bm_memcpy_s2d(bm_handle, in_tensors[0].device_mem, (void *)&token);
   net_launch(net_embed_cache, in_tensors, out_tensors);
-  auto out_mem = out_tensors[0].device_mem;
-
-  // blocks
-  int fa_bytes = bm_mem_get_device_size(
-      net_blocks_cache[FA_INTERVAL - 1]->stages[0].output_mems[1]);
-  int token_offset = (history_length - 1) * fa_bytes;
-  for (int idx = 0; idx < NUM_LAYERS; idx++) {
-    if (is_FA(idx)) {
-      net_launch_decode(idx, token_offset, out_mem, p_ids, mask_scratch,
-                        stage);
-      out_mem = net_blocks_cache[idx]->stages[stage].output_mems[0];
-    } else {
-      init_tensors(net_blocks_cache[idx], in_tensors, out_tensors);
-      in_tensors[0].device_mem = out_mem;
-      net_launch(net_blocks_cache[idx], in_tensors, out_tensors);
-      out_mem = net_blocks_cache[idx]->stages[0].output_mems[0];
-    }
-  }
+  auto out_mem = decode_hidden(out_tensors[0].device_mem, p_ids);
 
   // forward lmhead
   if (LM_ROWS > 1) {
@@ -1788,6 +1924,7 @@ PYBIND11_MODULE(chat, m) {
       .def_readonly("MAX_INPUT_LENGTH", &Qwen3_5::MAX_INPUT_LENGTH)
       .def_readonly("PREFILL_KV_LENGTH", &Qwen3_5::PREFILL_KV_LENGTH)
       .def_readonly("support_history", &Qwen3_5::support_history)
+      .def_readonly("is_dynamic", &Qwen3_5::is_dynamic)
       .def_readonly("history_length", &Qwen3_5::history_length)
       .def_readonly("has_vit", &Qwen3_5::has_vit)
       .def_readonly("support_mtp", &Qwen3_5::support_mtp)

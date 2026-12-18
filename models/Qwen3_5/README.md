@@ -129,6 +129,21 @@ As follows:
 A `@<path>` token ending in `.txt` or `.md` is replaced inline with the file's
 contents; any other `@<path>` attaches an image or video.
 
+#### Static multi-stage prefill
+
+Both `python_demo` and `cpp_demo` automatically select prefill stages based on the input length.
+
+``` shell
+llm_convert.py -m /workspace/Qwen3.5/Qwen3.5-2B-int4-AutoRound -s 2048 -c bm1688 \
+  --input_length_list 512+256+128+64 --use_history_kv --chunk_length 512 \
+  --llm_only --out_dir qwen3.5_static_kv
+```
+
+1) `--input_length_list`: join positive lengths with `+`, at least 64 tokens apart.
+   Do not combine with `--dynamic` or `--max_input_length`. Use batch 1, one device and no MTP.
+2) With `--use_history_kv`, the largest stage sets `--chunk_length` and must not exceed half of `-s`.
+   Omit both `--use_history_kv` and `--chunk_length` for ordinary static prefill.
+
 ### 2. LLM-only mode (skip the vision tower)
 
 For text-only workloads you can compile the bmodel without the vision tower
@@ -159,7 +174,8 @@ llm_convert.py -m /workspace/Qwen3.5/Qwen3.5-2B-int4-AutoRound -s 2048 \
 
 `--max_pixels`: multiple resolutions joined by `+`. Recommend 2x reduction each step; the
 largest preferably within `768,768`. Both `python_demo` and `cpp_demo` select the stage
-automatically. `--input_length_list` is not supported for Qwen3.5; use `--max_input_length`.
+automatically. Use `--max_input_length` for a single text prefill length or
+`--input_length_list` for static text stages, not both.
 
 ### 4. Multi-image batched VQA with ViT output caching
 

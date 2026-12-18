@@ -635,7 +635,8 @@ void ChatPipe::run_once(const std::string &input_str_in,
   int64_t duration_prefill = 0, duration_vit = 0, duration_decode = 0;
   int input_token_num = 0;
   const int max_input_tokens =
-      model.support_history ? model.SEQLEN : model.MAX_INPUT_LENGTH;
+      model.support_history ? model.SEQLEN - 1
+                            : std::min(model.SEQLEN - 1, model.MAX_INPUT_LENGTH);
   clock::time_point clock_start;
   switch (media_type) {
   case ChatPipe::IMAGE: {
@@ -764,7 +765,8 @@ void ChatPipe::run_once(const std::string &input_str_in,
     token = model.forward_next(following_position_ids);
     output_token_num++;
   }
-  history_max_posid = max_posid + 2;
+  // Static history reuses only tokens whose states were actually written.
+  history_max_posid = max_posid + (model.is_dynamic ? 2 : 1);
   std::cout << std::endl;
   auto clock_end = clock::now();
   duration_decode = std::chrono::duration_cast<std::chrono::milliseconds>(
