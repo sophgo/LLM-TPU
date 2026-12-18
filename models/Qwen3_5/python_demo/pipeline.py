@@ -389,8 +389,9 @@ class Qwen3_5():
 
         inputs = self.process(messages, media_type)
         token_len = inputs.input_ids.numel()
-        max_input_tokens = self.model.SEQLEN if self.model.support_history \
-            else self.model.MAX_INPUT_LENGTH
+        max_input_tokens = self.model.SEQLEN - 1
+        if not self.model.support_history:
+            max_input_tokens = min(max_input_tokens, self.model.MAX_INPUT_LENGTH)
         if token_len > max_input_tokens:
             if media_type in ["image", "video"]:
                 print("grid_thw:{}".format(inputs.image_grid_thw if media_type ==
@@ -465,7 +466,8 @@ class Qwen3_5():
             else:
                 pending = [self.model.forward_next(position_ids)]
             tok_num += len(pending)
-        self.history_max_posid = self.max_posid + 2
+        # Static history stores only tokens actually processed, not the sampled EOS.
+        self.history_max_posid = self.max_posid + (2 if self.model.is_dynamic else 1)
         next_end = time.time()
         first_duration = first_end - first_start
         next_duration = next_end - first_end
@@ -532,8 +534,9 @@ class Qwen3_5():
 
         inputs = self.process(messages, media_type)
         token_len = inputs.input_ids.numel()
-        max_input_tokens = self.model.SEQLEN if self.model.support_history \
-            else self.model.MAX_INPUT_LENGTH
+        max_input_tokens = self.model.SEQLEN - 1
+        if not self.model.support_history:
+            max_input_tokens = min(max_input_tokens, self.model.MAX_INPUT_LENGTH)
         if token_len > max_input_tokens:
             yield {"type": "notice",
                    "text": (f"Input too long: {token_len} tokens > "
@@ -601,7 +604,7 @@ class Qwen3_5():
                 dtype=np.int32)
             token = self.model.forward_next(position_ids)
             tok_num += 1
-        self.history_max_posid = self.max_posid + 2
+        self.history_max_posid = self.max_posid + (2 if self.model.is_dynamic else 1)
         next_end = time.time()
 
         ftl = first_end - first_start
