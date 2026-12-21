@@ -144,6 +144,18 @@ llm_convert.py -m /workspace/Qwen3.5/Qwen3.5-2B-int4-AutoRound -s 2048 -c bm1688
 2) With `--use_history_kv`, the largest stage sets `--chunk_length` and must not exceed half of `-s`.
    Omit both `--use_history_kv` and `--chunk_length` for ordinary static prefill.
 
+#### Shared prompt
+
+With `--use_history_kv`, the [Python](python_demo_share_prompt/) and
+[C++](cpp_demo_share_prompt/) demos prefill a common prompt once and restore
+its KV cache, convolution and recurrent states before each independent question.
+Both support the static stages above and dynamic history models. Python takes
+`--prompt FILE`; C++ accepts `--prompt "@file.txt"` or inline text.
+Shared mode uses the largest static stage that fits the remaining tokens.
+Below the smallest stage, it processes real tokens one at a time without
+sampling, so padding cannot change the linear-attention states. A smaller
+minimum stage reduces this tail cost.
+
 ### 2. LLM-only mode (skip the vision tower)
 
 For text-only workloads you can compile the bmodel without the vision tower

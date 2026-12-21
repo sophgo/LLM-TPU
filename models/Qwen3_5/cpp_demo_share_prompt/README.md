@@ -10,6 +10,8 @@ before each question.
 
 ## Compilation method (without the bundled sophon-opencv)
 
+This directory builds independently and supports dynamic and static multi-stage history prefill.
+
 ``` shell
 # Install opencv dependencies
 sudo apt update
