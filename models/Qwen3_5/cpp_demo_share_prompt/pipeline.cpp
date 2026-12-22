@@ -108,7 +108,8 @@ private:
   std::vector<int> get_position_ids(int token_len);
 
   // Process image
-  void vit_process_image(std::vector<float> &pixel_values, int vit_offset);
+  void vit_process_image(std::vector<float> &pixel_values,
+                         const std::vector<int> &grid, int vit_offset);
 
   // Process video
   void vit_process_video(std::vector<float> &pixel_values,
@@ -121,12 +122,9 @@ private:
   void print_chat_instructions();
 
   // Inference
-  int forward_prefill(std::vector<int> &position_ids_1d, int &max_posid,
-                      int &history_max_posid);
-
-  // Persistent state: shares multi-turn history between chat() and run_once()
-  int history_max_posid_state = 0;
-  int share_max_posid = 0; // history_max_posid at the end of the shared prompt
+  int forward_prefill(std::vector<int> &position_ids, int &max_posid,
+                      bool prefill_only);
+  int share_max_posid = 0;
 };
 
 // Get the media type
@@ -425,27 +423,19 @@ std::string strip(const std::string &s) {
   return s.substr(start, end - start + 1);
 }
 
-int ChatPipe::forward_prefill(std::vector<int> &position_ids_1d, int &max_posid,
-                              int &history_max_posid) {
-  if (model.history_length == 0 || support_history == false) {
-    history_max_posid = 0;
-    return model.forward_first(position_ids_1d);
+int ChatPipe::forward_prefill(std::vector<int> &position_ids, int &max_posid,
+                              bool prefill_only) {
+  if (prefill_only) {
+    model.forward_prompt(position_ids);
+    share_max_posid = max_posid + 1;
+    return 0;
   }
-
-  if (model.history_length + model.token_length + 128 > model.SEQLEN ||
-      model.history_length > model.PREFILL_KV_LENGTH) {
-    std::cerr << "Warning: History is full and clear it to continue."
-              << std::endl;
-    model.clear_history();
-    history_max_posid = 0;
-    return model.forward_first(position_ids_1d);
+  model.restore_share_prompt();
+  for (auto &x : position_ids) {
+    x += share_max_posid;
   }
-  // all id should increase by history_max_posid
-  for (auto &x : position_ids_1d) {
-    x += history_max_posid;
-  }
-  max_posid += history_max_posid;
-  return model.forward_first(position_ids_1d);
+  max_posid += share_max_posid;
+  return model.forward_first(position_ids);
 }
 
 // Compute timestamps
@@ -547,19 +537,21 @@ static std::string extractMedia(std::string &input_str) {
 // Main chat loop
 void ChatPipe::chat() {
   print_chat_instructions();
-  history_max_posid_state = 0;
   while (true) {
     std::string input_str;
     std::cout << "\nQuestion: ";
-    std::getline(std::cin, input_str);
+    if (!std::getline(std::cin, input_str)) {
+      break;
+    }
     input_str = strip(input_str);
+    if (input_str.empty()) {
+      continue;
+    }
     if (input_str == "/exit" || input_str == "/q" || input_str == "/quit") {
       break;
     }
     if (input_str == "/clear" || input_str == "/c" || input_str == "/new") {
-      model.clear_history();
-      history_max_posid_state = 0;
-      std::cout << "Chat history cleared." << std::endl;
+      std::cout << "Each question starts from the shared prompt." << std::endl;
       continue;
     }
 
@@ -588,12 +580,6 @@ void ChatPipe::run_once(const std::string &input_str_in,
   std::string input_str = strip(input_str_in);
   int token = 0;
   int max_posid = 0;
-  int &history_max_posid = history_max_posid_state;
-  // Before each inference, restore the shared prompt's kv cache and states so that each question
-  // is handled independently based on the shared prompt (during shared prefill the snapshot does not exist yet, so restore is a no-op
-  // and share_max_posid is at its initial value 0)
-  model.restore_share_prompt();
-  history_max_posid = share_max_posid;
 
   auto medias = splitString(media_path);
   auto media_type = get_media_type(medias);
@@ -604,6 +590,10 @@ void ChatPipe::run_once(const std::string &input_str_in,
     return;
   }
   if (media_type != ChatPipe::TEXT) {
+    if (!model.has_vit) {
+      std::cerr << "This model only accepts text." << std::endl;
+      return;
+    }
     // check file exists
     for (auto &m : medias) {
       if (!std::filesystem::exists(m)) {
@@ -618,8 +608,7 @@ void ChatPipe::run_once(const std::string &input_str_in,
   }
   int64_t duration_prefill = 0, duration_vit = 0, duration_decode = 0;
   int input_token_num = 0;
-  const int max_input_tokens =
-      model.support_history ? model.SEQLEN : model.MAX_INPUT_LENGTH;
+  const int max_input_tokens = model.input_limit();
   clock::time_point clock_start;
   switch (media_type) {
   case ChatPipe::IMAGE: {
@@ -649,7 +638,7 @@ void ChatPipe::run_once(const std::string &input_str_in,
     model.forward_embed(tokens);
     auto clock_vit_start = clock::now();
     for (int i = 0; i < num_medias; ++i) {
-      vit_process_image(pixel_values[i], vit_offset[i] + 1);
+      vit_process_image(pixel_values[i], grid_thws[i], vit_offset[i] + 1);
     }
     auto clock_vit_end = clock::now();
     duration_vit = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -658,7 +647,7 @@ void ChatPipe::run_once(const std::string &input_str_in,
     auto position_ids = get_rope_index(tokens, grid_thws, IMAGE_PAD_TOKEN);
     std::vector<int> position_ids_1d =
         flatten_position_ids(position_ids, max_posid);
-    token = forward_prefill(position_ids_1d, max_posid, history_max_posid);
+    token = forward_prefill(position_ids_1d, max_posid, prefill_only);
   } break;
   case VIDEO: {
     // Video only deal with first video path
@@ -695,7 +684,7 @@ void ChatPipe::run_once(const std::string &input_str_in,
         get_rope_index(tokens, {config.grid_thw}, VIDEO_PAD_TOKEN);
     std::vector<int> position_ids_1d =
         flatten_position_ids(position_ids, max_posid);
-    token = forward_prefill(position_ids_1d, max_posid, history_max_posid);
+    token = forward_prefill(position_ids_1d, max_posid, prefill_only);
   } break;
   case TEXT: {
     std::string sentence_input = build_text_prompt(input_str, !prefill_only);
@@ -710,7 +699,7 @@ void ChatPipe::run_once(const std::string &input_str_in,
     model.forward_embed(tokens);
     auto position_ids_1d = get_position_ids(tokens.size());
     max_posid = tokens.size() - 1;
-    token = forward_prefill(position_ids_1d, max_posid, history_max_posid);
+    token = forward_prefill(position_ids_1d, max_posid, prefill_only);
   } break;
   default:
     std::cerr << "Unsupported media type." << std::endl;
@@ -721,9 +710,6 @@ void ChatPipe::run_once(const std::string &input_str_in,
                          clock_prefill - clock_start)
                          .count();
   if (prefill_only) {
-    // Shared-prompt mode: only generate the kv cache and states, no answer is generated.
-    // After prefill, history contains only the prompt tokens, and the next position is max_posid + 1
-    history_max_posid = max_posid + 1;
     std::cout << "\nFTL: " << duration_prefill / 1000.0f << " s" << std::endl;
     if (duration_vit > 0) {
       std::cout << "Vision [" << config.grid_thw[0] << ", "
@@ -738,7 +724,7 @@ void ChatPipe::run_once(const std::string &input_str_in,
   std::string text;
   int output_token_num = 0;
   std::vector<int> following_position_ids(3);
-  while (token != ID_IM_END && model.history_length < model.SEQLEN) {
+  while (token != ID_IM_END) {
     full_word_tokens.push_back(token);
     std::string word = tok->Decode(full_word_tokens);
     if (word.find("�") == std::string::npos) {
@@ -755,6 +741,9 @@ void ChatPipe::run_once(const std::string &input_str_in,
         }
       }
       full_word_tokens.clear();
+    }
+    if (model.history_length >= model.SEQLEN) {
+      break;
     }
     max_posid++;
     following_position_ids[0] = following_position_ids[1] =
@@ -794,12 +783,10 @@ void ChatPipe::share_prompt_prefill(const std::string &input_str,
   }
   std::cout << "\nPrefilling the shared prompt ..." << std::endl;
   run_once(input_str, media_path, true);
-  if (model.history_length == 0) {
+  if (!model.prompt_length()) {
     std::cerr << "Error: failed to prefill the shared prompt." << std::endl;
     exit(EXIT_FAILURE);
   }
-  model.save_share_prompt();
-  share_max_posid = history_max_posid_state;
   std::cout << "Shared prompt saved. Every question will be based on it."
             << std::endl;
 }
@@ -894,14 +881,14 @@ std::vector<int> ChatPipe::find_token_offset(const std::vector<int> &input_ids,
 
 // Process image
 void ChatPipe::vit_process_image(std::vector<float> &pixel_values,
-                                 int vit_offset) {
-  std::vector<int> position_ids = rot_pos({config.grid_thw});
+                                 const std::vector<int> &grid, int vit_offset) {
+  std::vector<int> position_ids = rot_pos({grid});
   std::vector<int> pos_ids;
   std::vector<float> pos_weight;
-  fast_pos_embed_interpolate(config.grid_thw, pos_ids, pos_weight);
+  fast_pos_embed_interpolate(grid, pos_ids, pos_weight);
 
   model.forward_vit(pixel_values.data(), position_ids, pos_ids, pos_weight,
-                    config.grid_thw, vit_offset);
+                    grid, vit_offset);
 }
 
 void ChatPipe::vit_process_video(std::vector<float> &pixel_values,

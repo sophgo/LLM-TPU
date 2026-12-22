@@ -19,6 +19,7 @@
 #include <numeric>
 #include <random>
 #include <stdio.h>
+#include <string>
 #include <vector>
 
 typedef std::vector<int> ArrayInt;
@@ -31,6 +32,10 @@ public:
   void init(int devid, std::string model_path, std::string config_path = "",
             bool do_sample = false, int repetition_window = 64);
   void deinit();
+  void forward_prompt(const ArrayInt &position_ids);
+  void restore_share_prompt();
+  int prompt_length() const { return prefix_length; }
+  int input_limit() const;
   void forward_embed(ArrayInt const &tokens);
   void forward_vit(const float *pixel_values, ArrayInt const &position_ids,
                    ArrayInt const &pos_idx, ArrayFloat const &pos_weight,
@@ -39,10 +44,6 @@ public:
   int forward_next(ArrayInt const &position_ids);
   bool check_stop(const std::string &text);
   void clear_history();
-  // snapshot/restore the kv cache & states of a shared prompt so that every
-  // subsequent prompt can be based on it independently
-  void save_share_prompt();
-  void restore_share_prompt();
 
   std::mt19937 sgen;
   Qwen3_5() : sgen(std::random_device()()) {};
@@ -59,7 +60,9 @@ private:
                   int size = 0);
   void init_by_names();
   int select_decode_stage();
-  int forward_first_with_kv(ArrayInt const &position_ids);
+  bm_device_mem_t decode_hidden(bm_device_mem_t hidden, const int *position_ids);
+  bm_device_mem_t static_prefill(const int *position_ids);
+  bm_device_mem_t dynamic_prefill_with_kv(ArrayInt const &position_ids);
   int generate(bm_device_mem_t &logits_mem);
   int greedy_search(bm_device_mem_t &logits_mem);
   int penalty_sample(bm_device_mem_t &logits_mem);
@@ -84,14 +87,16 @@ public:
   int MAX_PIXELS;
   int max_pos;
   bool lmhead_with_topk;
+  bool has_vit = false;
   bool support_history = false;
   bool prefill_mask = false;
+  bool is_dynamic = false;
   uint16_t mask_value;
   std::vector<int> visited_tokens;
   const int FA_INTERVAL = 4; // full attention interval
+  std::vector<int> vit_patch_list;
+  bool vit_dynamic = true;
   bool do_sample = false;
-  bool has_share_prompt = false;
-  int share_length = 0; // history_length when the shared prompt was saved
   // generation
   std::vector<std::string> stop_strings;
   float penalty;
@@ -113,8 +118,14 @@ private:
   const bm_net_info_t *net_vit;
   const bm_net_info_t *net_greedy_head, *net_sample_head;
   bm_device_mem_t dev_buffer;
-  std::vector<bm_device_mem_t> past_key;      // conv state or past key
-  std::vector<bm_device_mem_t> past_value;    // recurrent state or past value
-  std::vector<bm_device_mem_t> past_key_bk;   // backup of past_key
-  std::vector<bm_device_mem_t> past_value_bk; // backup of past_value
+  std::vector<bm_device_mem_t> past_key;   // conv state or past key
+  std::vector<bm_device_mem_t> past_value; // recurrent state or past value
+  struct Snapshot {
+    bm_device_mem_t live;
+    bm_device_mem_t saved;
+    size_t bytes;
+  };
+  int prefix_length = 0;
+  std::vector<Snapshot> snapshot;
+  void release_snapshot();
 };
