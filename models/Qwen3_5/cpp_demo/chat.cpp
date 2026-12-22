@@ -801,6 +801,11 @@ int Qwen3_5::forward_first(ArrayInt const &position_ids) {
               pos_ids.data() + i * MAX_INPUT_LENGTH);
   }
 
+  constexpr unsigned int kCV84X6 = 0x1694;
+  unsigned int chip_id = 0;
+  if (!is_dynamic && bm_get_chipid(bm_handle, &chip_id) != BM_SUCCESS)
+    throw std::runtime_error("Failed to query the chip ID for static prefill");
+
   auto out_mem = dev_buffer;
   empty_net(bm_handle, net_blocks[0]);
   std::vector<bm_tensor_t> in_tensors;
@@ -812,12 +817,13 @@ int Qwen3_5::forward_first(ArrayInt const &position_ids) {
         is_dynamic ? token_length * HIDDEN_SIZE * sizeof(uint16_t)
                    : bm_mem_get_device_size(in_tensors[0].device_mem));
     if (is_FA(idx)) {
-      // A static FA position input can alias the preceding block's workspace.
-      // Finish queued TPU writes before the host updates this shared address.
-      if (!is_dynamic && bm_thread_sync(bm_handle) != BM_SUCCESS)
-        throw std::runtime_error("Failed to synchronize before prefill position upload");
+      // CV84X6 CDMA uploads can race with the previous block's TPU write
+      // when its output and the position input share the same workspace.
+      if (chip_id == kCV84X6 &&
+          bm_thread_sync_from_core(bm_handle, 0) != BM_SUCCESS)
+        throw std::runtime_error("Failed to synchronize before position upload");
       if (bm_memcpy_s2d(bm_handle, in_tensors[1].device_mem,
-                        (void *)pos_ids.data()) != BM_SUCCESS)
+                        pos_ids.data()) != BM_SUCCESS)
         throw std::runtime_error("Failed to upload prefill position IDs");
       if (prefill_mask) {
         if (is_dynamic) {
@@ -841,17 +847,10 @@ int Qwen3_5::forward_first(ArrayInt const &position_ids) {
       if (is_dynamic) {
         in_tensors[0].shape.dims[1] = token_length;
       }
-      // The previous linear block may still be copying this state to Decode.
-      if (!is_dynamic && idx > 0 && !is_FA(idx - 1) &&
-          bm_thread_sync(bm_handle) != BM_SUCCESS)
-        throw std::runtime_error("Failed to synchronize before recurrent state reset");
       empty(bm_handle, in_tensors[1].device_mem); // recurrent state
     }
 
     net_launch(net_blocks[idx], in_tensors, out_tensors);
-    // The first linear handoff also diverged on the first prompt after load.
-    if (!is_dynamic && idx == 0 && bm_thread_sync(bm_handle) != BM_SUCCESS)
-      throw std::runtime_error("Failed to synchronize prefill block_0");
     if (is_FA(idx)) {
       bm_memcpy_d2d_byte(bm_handle, past_key[idx], 0,
                          net_blocks[idx]->stages[0].output_mems[1], 0,
