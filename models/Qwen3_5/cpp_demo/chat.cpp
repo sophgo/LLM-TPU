@@ -26,25 +26,6 @@ static void print_devmem_info(bm_handle_t &bm_handle) {
 }
 
 //===------------------------------------------------------------===//
-// Empty Func
-//===------------------------------------------------------------===//
-void empty(bm_handle_t &bm_handle, bm_device_mem_t &mem) {
-  int value = 0;
-  auto ret = bm_memset_device_ext(bm_handle, &value, 1, mem);
-  assert(BM_SUCCESS == ret);
-}
-
-void empty_net(bm_handle_t &bm_handle, const bm_net_info_t *net,
-               int stage = 0) {
-  for (int i = 0; i < net->input_num; i++) {
-    empty(bm_handle, net->stages[stage].input_mems[i]);
-  }
-  for (int i = 0; i < net->output_num; i++) {
-    empty(bm_handle, net->stages[stage].output_mems[i]);
-  }
-}
-
-//===------------------------------------------------------------===//
 // Generation Config
 //===------------------------------------------------------------===//
 struct GenerationConfig {
@@ -128,7 +109,7 @@ void Qwen3_5::net_launch(const bm_net_info_t *net,
   auto ret = bmrt_launch_tensor_ex(p_bmrt, net->name, in_tensors.data(),
                                    net->input_num, out_tensors.data(),
                                    net->output_num, true, false);
-  assert(ret);
+  if (!ret) throw std::runtime_error(std::string("Launch failed: ") + net->name);
 }
 
 void Qwen3_5::net_launch_decode(int idx, int kv_offset,
@@ -165,7 +146,7 @@ void Qwen3_5::d2d(bm_device_mem_t &dst, bm_device_mem_t &src, int offset,
   if (!size) {
     size = bm_mem_get_device_size(src);
   }
-  bm_memcpy_d2d_byte(bm_handle, dst, offset, src, 0, size);
+  dispatch.copy(dst, offset, src, 0, size);
 }
 
 void Qwen3_5::clear_history() {
@@ -173,8 +154,8 @@ void Qwen3_5::clear_history() {
     return;
   }
   for (int i = 0; i < NUM_LAYERS; i++) {
-    empty(bm_handle, past_key[i]);
-    empty(bm_handle, past_value[i]);
+    dispatch.clear(past_key[i]);
+    dispatch.clear(past_value[i]);
   }
   history_length = 0;
 }
@@ -320,7 +301,7 @@ void Qwen3_5::init_by_names() {
 }
 
 void Qwen3_5::init(int dev_id, std::string model_path, std::string config_path,
-                   bool do_sample_, int repetition_window_) {
+                    bool do_sample_, int repetition_window_, uint32_t core_mask) {
 
   // request bm_handle
   std::cout << "Device [ " << dev_id << " ] loading .....\n";
@@ -330,16 +311,26 @@ void Qwen3_5::init(int dev_id, std::string model_path, std::string config_path,
   // create bmruntime
   p_bmrt = bmrt_create(bm_handle);
   assert(NULL != p_bmrt);
-  bmrt_set_flags(p_bmrt, BM_RUNTIME_SHARE_MEM);
+  if (!dispatch.configure(p_bmrt, bm_handle, core_mask)) {
+    bmrt_destroy(p_bmrt);
+    bm_dev_free(bm_handle);
+    throw std::invalid_argument(
+        "Invalid core mask (non-zero mask requires CV84X6) or unsupported runtime/device");
+  }
   // load bmodel by file
   printf("Model[%s] loading ....\n", model_path.c_str());
   bool ret = bmrt_load_bmodel(p_bmrt, model_path.c_str());
-  assert(true == ret);
+  if (!ret) {
+    bmrt_destroy(p_bmrt);
+    bm_dev_free(bm_handle);
+    throw std::runtime_error("Failed to load bmodel for the requested core window");
+  }
   bm_thread_sync(bm_handle);
   printf("Done!\n");
   print_devmem_info(bm_handle);
 
   init_by_names();
+  prefill_inputs.init(bm_handle);
 
   visited_tokens.resize(SEQLEN);
 
@@ -357,8 +348,8 @@ void Qwen3_5::init(int dev_id, std::string model_path, std::string config_path,
       // reuse value as recurrent state
       past_value[i] = net_blocks_cache[i]->stages[0].input_mems[2];
     }
-    empty(bm_handle, past_key[i]);
-    empty(bm_handle, past_value[i]);
+    dispatch.clear(past_key[i]);
+    dispatch.clear(past_value[i]);
   }
 
   if (!support_history) {
@@ -422,6 +413,8 @@ void Qwen3_5::clear_vit_cache() {
 }
 
 void Qwen3_5::deinit() {
+  dispatch.drain_copies();
+  prefill_inputs.release();
   clear_vit_cache();
   bm_free_device(bm_handle, dev_buffer);
   bmrt_destroy(p_bmrt);
@@ -440,6 +433,7 @@ int Qwen3_5::greedy_search(bm_device_mem_t &logits_mem) {
 }
 
 void Qwen3_5::forward_embed(ArrayInt const &tokens) {
+  dispatch.drain_copies();
   token_length = tokens.size();
   assert(token_length < SEQLEN);
 
@@ -448,14 +442,14 @@ void Qwen3_5::forward_embed(ArrayInt const &tokens) {
   if (!support_history) {
     assert(token_length <= MAX_INPUT_LENGTH);
   }
-  // empty(bm_handle, dev_buffer);
   for (int i = 0; i < token_length; i += MAX_INPUT_LENGTH) {
     std::vector<bm_tensor_t> in_tensors;
     std::vector<bm_tensor_t> out_tensors;
     init_tensors(net_embed, in_tensors, out_tensors);
     int real_len = std::min(MAX_INPUT_LENGTH, token_length - i);
+    prefill_inputs.before_embedding(i, real_len, MAX_INPUT_LENGTH);
     if (real_len != MAX_INPUT_LENGTH) {
-      empty(bm_handle, in_tensors[0].device_mem);
+      dispatch.clear(in_tensors[0].device_mem);
     }
     bm_memcpy_s2d_partial(bm_handle, in_tensors[0].device_mem,
                           (void *)(visited_tokens.data() + i),
@@ -501,7 +495,7 @@ void Qwen3_5::forward_vit(const float *pixel_values,
       // The key encodes grid_thw, so the cached entry's token count must match
       // hw/4; assert to catch any stale/corrupted entry loudly.
       assert(it->second.num_tokens == hw / 4);
-      bm_memcpy_d2d_byte(bm_handle, dev_buffer, dst_offset, it->second.mem, 0,
+      dispatch.copy(dev_buffer, dst_offset, it->second.mem, 0,
                         it->second.num_tokens * HIDDEN_SIZE * sizeof(uint16_t));
       return;
     }
@@ -518,7 +512,7 @@ void Qwen3_5::forward_vit(const float *pixel_values,
     stage = std::max(0, stage - 1);
     assert(hw <= vit_patch_list[0]);
   }
-  empty_net(bm_handle, net_vit, stage);
+  dispatch.clear_net(net_vit, stage);
   std::vector<bm_tensor_t> in_tensors;
   std::vector<bm_tensor_t> out_tensors;
   init_tensors(net_vit, in_tensors, out_tensors, stage);
@@ -550,7 +544,7 @@ void Qwen3_5::forward_vit(const float *pixel_values,
   net_launch(net_vit, in_tensors, out_tensors);
 
   // place the freshly computed image embeddings into dev_buffer (as before)
-  bm_memcpy_d2d_byte(bm_handle, dev_buffer, dst_offset,
+  dispatch.copy(dev_buffer, dst_offset,
                      out_tensors[0].device_mem, 0, vit_size);
 
   // ===== store the result into the ViT cache for future reuse =====
@@ -571,7 +565,7 @@ void Qwen3_5::forward_vit(const float *pixel_values,
     VitCacheEntry entry;
     auto ret = bm_malloc_device_byte(bm_handle, &entry.mem, vit_size);
     assert(BM_SUCCESS == ret);
-    bm_memcpy_d2d_byte(bm_handle, entry.mem, 0, out_tensors[0].device_mem, 0,
+    dispatch.copy(entry.mem, 0, out_tensors[0].device_mem, 0,
                        vit_size);
     entry.num_tokens = hw / 4;
     vit_cache[cache_key] = entry;
@@ -623,7 +617,7 @@ void Qwen3_5::forward_vit_video(const float *pixel_values,
       assert(it->second.frame_tokens == hw / 4);
       for (int i = 0; i < num_frames; ++i) {
         int dst_offset = p_vit_offsets[i] * HIDDEN_SIZE * sizeof(uint16_t);
-        bm_memcpy_d2d_byte(bm_handle, dev_buffer, dst_offset, it->second.mem,
+        dispatch.copy(dev_buffer, dst_offset, it->second.mem,
                            (size_t)i * frame_size, frame_size);
       }
       return;
@@ -668,7 +662,7 @@ void Qwen3_5::forward_vit_video(const float *pixel_values,
       stage = std::max(0, stage - 1);
       assert(hw <= vit_patch_list[0]);
     }
-    empty_net(bm_handle, net_vit, stage);
+    dispatch.clear_net(net_vit, stage);
     std::vector<bm_tensor_t> in_tensors;
     std::vector<bm_tensor_t> out_tensors;
     init_tensors(net_vit, in_tensors, out_tensors, stage);
@@ -702,10 +696,10 @@ void Qwen3_5::forward_vit_video(const float *pixel_values,
 
     int dst_offset = p_vit_offsets[i] * HIDDEN_SIZE * sizeof(uint16_t);
     // place the freshly computed patch embeddings into dev_buffer (as before)
-    bm_memcpy_d2d_byte(bm_handle, dev_buffer, dst_offset,
+    dispatch.copy(dev_buffer, dst_offset,
                        out_tensors[0].device_mem, 0, frame_size);
     if (store) {
-      bm_memcpy_d2d_byte(bm_handle, entry_mem, (size_t)i * frame_size,
+      dispatch.copy(entry_mem, (size_t)i * frame_size,
                          out_tensors[0].device_mem, 0, frame_size);
     }
   }
@@ -838,6 +832,7 @@ bm_device_mem_t Qwen3_5::static_prefill(const int *position_ids) {
       std::fill_n(row, past, 0);
       std::fill(row + capacity, row + capacity + r + 1, 0);
     }
+    prefill_inputs.begin_chunk(start);
     for (int i = 0; i < NUM_LAYERS; ++i) {
       const bool fa = is_FA(i);
       auto *net = fa && past ? net_blocks_kv[i] : net_blocks[i];
@@ -856,11 +851,8 @@ bm_device_mem_t Qwen3_5::static_prefill(const int *position_ids) {
       }
       init_tensors(net, inputs, outputs, s);
       auto &input = inputs[0].device_mem;
-      // Finish the previous layer's cache copies before reusing shared stage memory.
-      if (bm_thread_sync(bm_handle) != BM_SUCCESS) {
-        throw std::runtime_error("Failed to synchronize static prefill inputs");
-      }
-      bm_memcpy_d2d_byte(bm_handle, input, 0, dev_buffer,
+      prefill_inputs.before_shared_stage();
+      dispatch.copy(input, 0, dev_buffer,
                          (i == 0 ? start : 0) * row_bytes, len * row_bytes);
       outputs[0].device_mem = dev_buffer;
       if (fa) {
@@ -869,10 +861,7 @@ bm_device_mem_t Qwen3_5::static_prefill(const int *position_ids) {
             (past && inputs[3].shape.dims[1] != capacity)) {
           throw std::runtime_error("Invalid static FA mask or history shape");
         }
-        bm_memcpy_s2d_partial(bm_handle, inputs[1].device_mem, pos.data(),
-                              pos.size() * sizeof(int));
-        bm_memcpy_s2d_partial(bm_handle, inputs[2].device_mem, mask.data(),
-                              mask.size() * sizeof(uint16_t));
+        prefill_inputs.bind(inputs, pos.data(), pos.size(), mask);
         if (past) {
           inputs[3].device_mem = past_key[i];
           inputs[4].device_mem = past_value[i];
@@ -881,16 +870,16 @@ bm_device_mem_t Qwen3_5::static_prefill(const int *position_ids) {
         d2d(inputs[1].device_mem, past_value[i]);
         d2d(inputs[2].device_mem, past_key[i]);
       } else {
-        empty(bm_handle, inputs[1].device_mem);
+        dispatch.clear(inputs[1].device_mem);
         if (support_history) {
-          empty(bm_handle, inputs[2].device_mem);
+          dispatch.clear(inputs[2].device_mem);
         }
       }
       net_launch(net, inputs, outputs);
       if (fa) {
-        bm_memcpy_d2d_byte(bm_handle, past_key[i], past * KV_BYTES,
+        dispatch.copy(past_key[i], past * KV_BYTES,
                            outputs[1].device_mem, 0, count * KV_BYTES);
-        bm_memcpy_d2d_byte(bm_handle, past_value[i], past * KV_BYTES,
+        dispatch.copy(past_value[i], past * KV_BYTES,
                            outputs[2].device_mem, 0, count * KV_BYTES);
       } else {
         d2d(past_key[i], outputs[1].device_mem);
@@ -940,37 +929,32 @@ int Qwen3_5::forward_first(ArrayInt const &position_ids) {
     }
   }
   assert((int)position_ids.size() == token_length * 3);
-  // pad position ids up to MAX_INPUT_LENGTH (3 mrope rows for FA layers);
-  // padding rows keep value 0
-  ArrayInt pos_ids(MAX_INPUT_LENGTH * 3, 0);
+  // Static FA uses padded rows; dynamic FA reads three packed rows.
+  const int prefill_len = is_dynamic ? token_length : MAX_INPUT_LENGTH;
+  ArrayInt pos_ids(prefill_len * 3, 0);
   for (int i = 0; i < 3; i++) {
     std::copy(position_ids.data() + i * token_length,
               position_ids.data() + i * token_length + token_length,
-              pos_ids.data() + i * MAX_INPUT_LENGTH);
+              pos_ids.data() + i * prefill_len);
   }
 
   auto out_mem = dev_buffer;
-  empty_net(bm_handle, net_blocks[0]);
+  dispatch.clear_net(net_blocks[0]);
+  prefill_inputs.begin_chunk(0);
   std::vector<bm_tensor_t> in_tensors;
   std::vector<bm_tensor_t> out_tensors;
   for (int idx = 0; idx < NUM_LAYERS; idx++) {
     init_tensors(net_blocks[idx], in_tensors, out_tensors);
     out_tensors[0].device_mem = out_mem;
-    d2d(in_tensors[0].device_mem, out_mem, 0,
-        is_dynamic ? token_length * HIDDEN_SIZE * sizeof(uint16_t)
-                   : bm_mem_get_device_size(in_tensors[0].device_mem));
+    const bool batch = !is_dynamic && !net_blocks[idx]->is_dynamic &&
+                       net_blocks[idx]->stage_num == 1;
+    // The LA memset below fences hidden and preceding state copies. FA has
+    // no such memset: keep its hidden copy synchronous before CDMA uploads.
+    const auto hidden_bytes = is_dynamic ? size_t(token_length) * HIDDEN_SIZE * sizeof(uint16_t)
+                                         : bm_mem_get_device_size(in_tensors[0].device_mem);
+    dispatch.prefill_copy(in_tensors[0].device_mem, out_mem, hidden_bytes,
+                          batch && !is_FA(idx));
     if (is_FA(idx)) {
-      bm_memcpy_s2d(bm_handle, in_tensors[1].device_mem, (void *)pos_ids.data());
-      if (prefill_mask) {
-        if (is_dynamic) {
-          bm_memcpy_s2d_partial(bm_handle, in_tensors[2].device_mem,
-                                (void *)attention_mask.data(),
-                                token_length * token_length * sizeof(uint16_t));
-        } else {
-          bm_memcpy_s2d(bm_handle, in_tensors[2].device_mem,
-                        (void *)attention_mask.data());
-        }
-      }
       if (is_dynamic) {
         in_tensors[0].shape.dims[1] = token_length;
         in_tensors[1].shape.dims[1] = token_length;
@@ -979,27 +963,23 @@ int Qwen3_5::forward_first(ArrayInt const &position_ids) {
           in_tensors[2].shape.dims[3] = token_length;
         }
       }
+      prefill_inputs.bind(in_tensors, pos_ids.data(), pos_ids.size(), attention_mask);
     } else {
       if (is_dynamic) {
         in_tensors[0].shape.dims[1] = token_length;
       }
-      empty(bm_handle, in_tensors[1].device_mem); // recurrent state
+      dispatch.clear(in_tensors[1].device_mem); // 循环状态
     }
 
     net_launch(net_blocks[idx], in_tensors, out_tensors);
-    if (is_FA(idx)) {
-      bm_memcpy_d2d_byte(bm_handle, past_key[idx], 0,
-                         net_blocks[idx]->stages[0].output_mems[1], 0,
-                         KV_BYTES * token_length);
-      bm_memcpy_d2d_byte(bm_handle, past_value[idx], 0,
-                         net_blocks[idx]->stages[0].output_mems[2], 0,
-                         KV_BYTES * token_length);
-    } else {
-      // reuse key as conv state
-      d2d(past_key[idx], net_blocks[idx]->stages[0].output_mems[1]);
-      // reuse value as recurrent state
-      d2d(past_value[idx], net_blocks[idx]->stages[0].input_mems[1]);
-    }
+    // LA updates recurrent state in place; FA returns a separate V tensor.
+    const auto &stage = net_blocks[idx]->stages[0];
+    const auto value = is_FA(idx) ? stage.output_mems[2] : stage.input_mems[1];
+    const size_t kv_bytes = size_t(KV_BYTES) * token_length;
+    dispatch.prefill_copy(past_key[idx], stage.output_mems[1],
+                          is_FA(idx) ? kv_bytes : stage.output_mems[1].size, batch);
+    dispatch.prefill_copy(past_value[idx], value, is_FA(idx) ? kv_bytes : value.size,
+                          batch && idx + 1 < NUM_LAYERS);
   }
 
   // forward lmhead
@@ -1023,7 +1003,7 @@ int Qwen3_5::forward_first_with_kv(ArrayInt const &position_ids) {
   ArrayInt pos_ids(3 * MAX_INPUT_LENGTH, 0);
 
   auto out_mem = dev_buffer;
-  empty_net(bm_handle, net_blocks[0]);
+  dispatch.clear_net(net_blocks[0]);
   std::vector<bm_tensor_t> in_tensors;
   std::vector<bm_tensor_t> out_tensors;
   int k_idx = prefill_mask ? 3 : 2;
@@ -1039,7 +1019,7 @@ int Qwen3_5::forward_first_with_kv(ArrayInt const &position_ids) {
                 pos_ids.data() + i * cur_len);
     }
 
-    // assert(old_length <= PREFILL_KV_LENGTH);
+    prefill_inputs.begin_chunk(t);
     for (int idx = 0; idx < NUM_LAYERS; idx++) {
       auto fa = is_FA(idx);
       auto &net = (old_kvlen > 0 && fa) ? net_blocks_kv[idx] : net_blocks[idx];
@@ -1049,7 +1029,7 @@ int Qwen3_5::forward_first_with_kv(ArrayInt const &position_ids) {
       if (idx == 0) {
         // for the first block, we need to copy input from dev_buffer to
         // in_tensors[0] with offset
-        bm_memcpy_d2d_byte(bm_handle, in_tensors[0].device_mem, 0, dev_buffer,
+        dispatch.copy(in_tensors[0].device_mem, 0, dev_buffer,
                            t * HIDDEN_SIZE * sizeof(uint16_t),
                            cur_len * HIDDEN_SIZE * sizeof(uint16_t));
       } else {
@@ -1057,11 +1037,9 @@ int Qwen3_5::forward_first_with_kv(ArrayInt const &position_ids) {
             cur_len * HIDDEN_SIZE * sizeof(uint16_t));
       }
       if (fa) {
-        bm_memcpy_s2d_partial(bm_handle, in_tensors[1].device_mem,
-                              (void *)(pos_ids.data()),
-                              cur_len * 3 * sizeof(int));
         in_tensors[0].shape.dims[1] = cur_len;
         in_tensors[1].shape.dims[1] = cur_len;
+        prefill_inputs.bind(in_tensors, pos_ids.data(), 3ULL * cur_len);
         // copy old kv to new kv with offset
         if (old_kvlen > 0) {
           d2d(in_tensors[k_idx].device_mem, past_key[idx], 0,
@@ -1078,8 +1056,8 @@ int Qwen3_5::forward_first_with_kv(ArrayInt const &position_ids) {
           d2d(in_tensors[1].device_mem, past_value[idx]);
           d2d(in_tensors[2].device_mem, past_key[idx]);
         } else {
-          empty(bm_handle, in_tensors[1].device_mem); // recurrent state
-          empty(bm_handle, in_tensors[2].device_mem); // conv state
+          dispatch.clear(in_tensors[1].device_mem); // 循环状态
+          dispatch.clear(in_tensors[2].device_mem); // 卷积状态
         }
         in_tensors[0].shape.dims[1] = cur_len;
       }
@@ -1087,10 +1065,10 @@ int Qwen3_5::forward_first_with_kv(ArrayInt const &position_ids) {
       net_launch(net, in_tensors, out_tensors);
       if (fa) {
         size_t offset = old_kvlen * KV_BYTES;
-        bm_memcpy_d2d_byte(bm_handle, past_key[idx], offset,
+        dispatch.copy(past_key[idx], offset,
                            net->stages[0].output_mems[1], 0,
                            KV_BYTES * cur_len);
-        bm_memcpy_d2d_byte(bm_handle, past_value[idx], offset,
+        dispatch.copy(past_value[idx], offset,
                            net->stages[0].output_mems[2], 0,
                            KV_BYTES * cur_len);
       } else {

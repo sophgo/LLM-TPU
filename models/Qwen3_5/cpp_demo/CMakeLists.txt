@@ -19,6 +19,8 @@ else()
     message(STATUS "OpenCV version: ${OpenCV_VERSION}")
 endif()
 
+set(LLM_TPU_ROOT "${PROJECT_SOURCE_DIR}/../../..")
+include_directories(${LLM_TPU_ROOT}/support/include)
 include_directories(${PROJECT_SOURCE_DIR}/include)
 include_directories(/opt/sophon/libsophon-current/include)
 link_directories(${PROJECT_SOURCE_DIR}/lib)

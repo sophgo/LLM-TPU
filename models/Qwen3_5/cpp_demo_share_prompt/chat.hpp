@@ -8,6 +8,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "bmruntime_interface.h"
+#include "../prefill_inputs.hpp"
 #include "memory.h"
 #include <algorithm>
 #include <assert.h>
@@ -106,6 +107,7 @@ public:
   int repetition_window; // sliding window for repetition penalty
 
 private:
+  QwenPrefillInputs prefill_inputs;
   bm_handle_t bm_handle;
   void *p_bmrt;
   std::vector<const bm_net_info_t *> net_blocks;

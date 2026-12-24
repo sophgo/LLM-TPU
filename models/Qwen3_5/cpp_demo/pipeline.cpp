@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cerrno>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -60,8 +61,14 @@ public:
 
   ChatPipe(int devid, float video_ratio, float video_fps,
            const std::string &model_path, const std::string &config_path,
-           bool do_sample = false, int repetition_window = 64);
-  ~ChatPipe() { model.deinit(); }
+           bool do_sample = false, int repetition_window = 64, uint32_t core_mask = 0);
+  ~ChatPipe() {
+    try {
+      model.deinit();
+    } catch (const std::exception &e) {
+      std::cerr << "Qwen teardown failed: " << e.what() << '\n';
+    }
+  }
   // Main chat loop
   void chat();
   // Single (programmatic) inference: process one input and return without entering the interactive loop
@@ -178,8 +185,8 @@ std::vector<int> ChatPipe::get_position_ids(int token_len) {
 ChatPipe::ChatPipe(int devid, float video_ratio, float video_fps,
                    const std::string &model_path,
                    const std::string &config_path, bool do_sample,
-                   int repetition_window) {
-  model.init(devid, model_path, config_path, do_sample, repetition_window);
+                   int repetition_window, uint32_t core_mask) {
+  model.init(devid, model_path, config_path, do_sample, repetition_window, core_mask);
   spatial_merge_size = 2;
   spatial_merge_unit = spatial_merge_size * spatial_merge_size;
   tokens_per_second = 2;
@@ -948,6 +955,8 @@ void Usage() {
       "  -f, --video_fps   : Set video fps, default is 1.0\n"
       "  -s, --do_sample   : Enable sampling during generation\n"
       "  -d, --devid       : Set devices to run for model, default is '0'\n"
+      "  -k, --core_mask   : CV84X6 contiguous mask (0=AUTO, 0x6=cores 1,2);\n"
+      "                      bm1684x/bm1688 must keep 0\n"
       "  -p, --prompt      : Programmatic mode prompt; if set, run a single\n"
       "                      inference and exit (non-interactive). Include\n"
       "                      @<path> to attach image/video (repeat for\n"
@@ -962,11 +971,12 @@ void processArguments(int argc, char *argv[], std::string &model_path,
                       std::string &config_path, std::string &image_path,
                       int &device, float &video_ratio, float &video_fps,
                       bool &do_sample, std::string &prompt, bool &has_prompt,
-                      int &rep_window) {
+                      int &rep_window, uint32_t &core_mask) {
   struct option longOptions[] = {
       {"model", required_argument, nullptr, 'm'},
       {"config", required_argument, nullptr, 'c'},
       {"devid", required_argument, nullptr, 'd'},
+      {"core_mask", required_argument, nullptr, 'k'},
       {"video_ratio", required_argument, nullptr, 'r'},
       {"video_fps", required_argument, nullptr, 'f'},
       {"do_sample", no_argument, nullptr, 's'},
@@ -977,7 +987,7 @@ void processArguments(int argc, char *argv[], std::string &model_path,
 
   int optionIndex = 0;
   int option;
-  while ((option = getopt_long(argc, argv, "m:c:d:r:f:p:w:sh", longOptions,
+  while ((option = getopt_long(argc, argv, "m:c:d:k:r:f:p:w:sh", longOptions,
                                &optionIndex)) != -1) {
     switch (option) {
     case 'm':
@@ -989,6 +999,17 @@ void processArguments(int argc, char *argv[], std::string &model_path,
     case 'd':
       device = atoi(optarg);
       break;
+    case 'k': {
+      char *end = nullptr;
+      errno = 0;
+      unsigned long mask = std::strtoul(optarg, &end, 0);
+      if (errno || end == optarg || *end || mask > 0xf || *optarg == '-') {
+        std::cerr << "Invalid --core_mask: " << optarg << std::endl;
+        exit(EXIT_FAILURE);
+      }
+      core_mask = static_cast<uint32_t>(mask);
+      break;
+    }
     case 'r':
       video_ratio = atof(optarg);
       break;
@@ -1028,23 +1049,29 @@ int main(int argc, char *argv[]) {
   std::string prompt;
   bool has_prompt = false;
   int rep_window = 64;
+  uint32_t core_mask = 0;
 
   processArguments(argc, argv, model_path, config_path, image_path, dev_id,
                    video_ratio, video_fps, do_sample, prompt, has_prompt,
-                   rep_window);
+                   rep_window, core_mask);
   if (model_path.empty() || config_path.empty()) {
     Usage();
     exit(EXIT_FAILURE);
   }
   assert(video_fps > 0);
-  ChatPipe pipeline(dev_id, video_ratio, video_fps, model_path, config_path,
-                    do_sample, rep_window);
-  if (has_prompt) {
-    // Programmatic (non-interactive) mode: exit after running inference once
-    std::string media_path = extractMedia(prompt);
-    pipeline.run_once(prompt, media_path);
-  } else {
-    pipeline.chat();
+  try {
+    ChatPipe pipeline(dev_id, video_ratio, video_fps, model_path, config_path,
+                      do_sample, rep_window, core_mask);
+    if (has_prompt) {
+      // Programmatic (non-interactive) mode: exit after running inference once
+      std::string media_path = extractMedia(prompt);
+      pipeline.run_once(prompt, media_path);
+    } else {
+      pipeline.chat();
+    }
+  } catch (const std::exception &e) {
+    std::cerr << "Error: " << e.what() << std::endl;
+    return EXIT_FAILURE;
   }
   return 0;
 }

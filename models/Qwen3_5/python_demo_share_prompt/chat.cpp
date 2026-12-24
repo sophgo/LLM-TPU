@@ -8,6 +8,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "bmruntime_interface.h"
+#include "../prefill_inputs.hpp"
 #include "memory.h"
 #include <algorithm>
 #include <assert.h>
@@ -97,6 +98,7 @@ public:
   int repetition_window; // sliding window for repetition penalty
 
 private:
+  QwenPrefillInputs prefill_inputs;
   bm_handle_t bm_handle;
   void *p_bmrt;
   std::vector<const bm_net_info_t *> net_blocks;
@@ -422,6 +424,7 @@ void Qwen3_5::init(int dev_id, std::string model_path, std::string config_path,
   print_devmem_info(bm_handle);
 
   init_by_names();
+  prefill_inputs.init(bm_handle);
 
   visited_tokens.resize(SEQLEN);
 
@@ -492,6 +495,7 @@ void Qwen3_5::init(int dev_id, std::string model_path, std::string config_path,
 }
 
 void Qwen3_5::deinit() {
+  prefill_inputs.release();
   release_snapshot();
   bm_free_device(bm_handle, dev_buffer);
   bmrt_destroy(p_bmrt);
@@ -524,6 +528,7 @@ void Qwen3_5::forward_embed(ArrayInt const &tokens) {
     std::vector<bm_tensor_t> out_tensors;
     init_tensors(net_embed, in_tensors, out_tensors);
     int real_len = std::min(MAX_INPUT_LENGTH, token_length - i);
+    prefill_inputs.before_embedding(i, real_len, MAX_INPUT_LENGTH);
     if (real_len != MAX_INPUT_LENGTH) {
       empty(bm_handle, in_tensors[0].device_mem);
     }
@@ -675,6 +680,7 @@ bm_device_mem_t Qwen3_5::static_prefill(const int *position_ids) {
       std::fill_n(row, past, 0);
       std::fill(row + capacity, row + capacity + r + 1, 0);
     }
+    prefill_inputs.begin_chunk(start);
     for (int i = 0; i < NUM_LAYERS; ++i) {
       const bool fa = is_FA(i);
       auto *net = fa && past ? net_blocks_kv[i] : net_blocks[i];
@@ -693,10 +699,7 @@ bm_device_mem_t Qwen3_5::static_prefill(const int *position_ids) {
       }
       init_tensors(net, inputs, outputs, s);
       auto &input = inputs[0].device_mem;
-      // Finish the previous layer's cache copies before reusing shared stage memory.
-      if (bm_thread_sync(bm_handle) != BM_SUCCESS) {
-        throw std::runtime_error("Failed to synchronize static prefill inputs");
-      }
+      prefill_inputs.before_shared_stage();
       bm_memcpy_d2d_byte(bm_handle, input, 0, dev_buffer,
                          (i == 0 ? start : 0) * row_bytes, len * row_bytes);
       outputs[0].device_mem = dev_buffer;
@@ -706,10 +709,7 @@ bm_device_mem_t Qwen3_5::static_prefill(const int *position_ids) {
             (past && inputs[3].shape.dims[1] != capacity)) {
           throw std::runtime_error("Invalid static FA mask or history shape");
         }
-        bm_memcpy_s2d_partial(bm_handle, inputs[1].device_mem, pos.data(),
-                              pos.size() * sizeof(int));
-        bm_memcpy_s2d_partial(bm_handle, inputs[2].device_mem, mask.data(),
-                              mask.size() * sizeof(uint16_t));
+        prefill_inputs.bind(inputs, pos.data(), pos.size(), mask);
         if (past) {
           inputs[3].device_mem = past_key[i];
           inputs[4].device_mem = past_value[i];
@@ -786,16 +786,14 @@ bm_device_mem_t Qwen3_5::dynamic_prefill_with_kv(ArrayInt const &position_ids) {
     }
 
     assert(old_kvlen <= PREFILL_KV_LENGTH);
+    prefill_inputs.begin_chunk(t);
     for (int idx = 0; idx < NUM_LAYERS; idx++) {
       auto fa = is_FA(idx);
       auto &net = (old_kvlen > 0 && fa) ? net_blocks_kv[idx] : net_blocks[idx];
       init_tensors(net, in_tensors, out_tensors);
       out_tensors[0].device_mem = out_mem;
 
-      // Finish cache transfers before overwriting shared prefill buffers.
-      if (bm_thread_sync(bm_handle) != BM_SUCCESS) {
-        throw std::runtime_error("Failed to synchronize history prefill inputs");
-      }
+      prefill_inputs.before_shared_stage();
       if (idx == 0) {
         // for the first block, we need to copy input from dev_buffer to
         // in_tensors[0] with offset
@@ -807,11 +805,9 @@ bm_device_mem_t Qwen3_5::dynamic_prefill_with_kv(ArrayInt const &position_ids) {
             cur_len * HIDDEN_SIZE * sizeof(uint16_t));
       }
       if (fa) {
-        bm_memcpy_s2d_partial(bm_handle, in_tensors[1].device_mem,
-                              (void *)(pos_ids.data()),
-                              cur_len * 3 * sizeof(int));
         in_tensors[0].shape.dims[1] = cur_len;
         in_tensors[1].shape.dims[1] = cur_len;
+        prefill_inputs.bind(in_tensors, pos_ids.data(), 3ULL * cur_len);
         // copy old kv to new kv with offset
         if (old_kvlen > 0) {
           d2d(in_tensors[k_idx].device_mem, past_key[idx], 0,
