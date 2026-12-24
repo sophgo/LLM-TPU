@@ -949,6 +949,11 @@ int Qwen3_5::forward_first(ArrayInt const &position_ids) {
               pos_ids.data() + i * MAX_INPUT_LENGTH);
   }
 
+  constexpr unsigned int kCV84X6 = 0x1694;
+  unsigned int chip_id = 0;
+  if (!is_dynamic && bm_get_chipid(bm_handle, &chip_id) != BM_SUCCESS)
+    throw std::runtime_error("Failed to query the chip ID for static prefill");
+
   auto out_mem = dev_buffer;
   empty_net(bm_handle, net_blocks[0]);
   std::vector<bm_tensor_t> in_tensors;
@@ -960,7 +965,14 @@ int Qwen3_5::forward_first(ArrayInt const &position_ids) {
         is_dynamic ? token_length * HIDDEN_SIZE * sizeof(uint16_t)
                    : bm_mem_get_device_size(in_tensors[0].device_mem));
     if (is_FA(idx)) {
-      bm_memcpy_s2d(bm_handle, in_tensors[1].device_mem, (void *)pos_ids.data());
+      // CV84X6 CDMA uploads can race with the previous block's TPU write
+      // when its output and the position input share the same workspace.
+      if (chip_id == kCV84X6 &&
+          bm_thread_sync_from_core(bm_handle, 0) != BM_SUCCESS)
+        throw std::runtime_error("Failed to synchronize before position upload");
+      if (bm_memcpy_s2d(bm_handle, in_tensors[1].device_mem,
+                        pos_ids.data()) != BM_SUCCESS)
+        throw std::runtime_error("Failed to upload prefill position IDs");
       if (prefill_mask) {
         if (is_dynamic) {
           bm_memcpy_s2d_partial(bm_handle, in_tensors[2].device_mem,
