@@ -635,8 +635,9 @@ void ChatPipe::run_once(const std::string &input_str_in,
   int64_t duration_prefill = 0, duration_vit = 0, duration_decode = 0;
   int input_token_num = 0;
   const int max_input_tokens =
-      model.support_history ? model.SEQLEN - 1
-                            : std::min(model.SEQLEN - 1, model.MAX_INPUT_LENGTH);
+      model.is_dynamic && model.support_history
+          ? model.SEQLEN - 1
+          : std::min(model.SEQLEN - 1, model.MAX_INPUT_LENGTH);
   clock::time_point clock_start;
   switch (media_type) {
   case ChatPipe::IMAGE: {

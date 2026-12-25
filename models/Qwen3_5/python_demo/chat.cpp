@@ -584,11 +584,7 @@ void Qwen3_5::init(int dev_id, std::string model_path) {
     status = bm_malloc_device_byte(bm_handle, &dev_buffer, buffer_size);
     assert(BM_SUCCESS == status);
   } else {
-    // Static embedding also writes the padded rows of the last chunk.
-    size_t rows = SEQLEN;
-    if (!is_dynamic) {
-      rows = (rows + MAX_INPUT_LENGTH - 1) / MAX_INPUT_LENGTH * MAX_INPUT_LENGTH;
-    }
+    const size_t rows = is_dynamic ? SEQLEN : MAX_INPUT_LENGTH;
     auto buffer_size = rows * HIDDEN_SIZE * sizeof(uint16_t);
     status = bm_malloc_device_byte(bm_handle, &dev_buffer, buffer_size);
     assert(BM_SUCCESS == status);
@@ -881,10 +877,12 @@ void Qwen3_5::set_sampling_params() {
 }
 
 void Qwen3_5::forward_embed(ArrayInt const &tokens) {
+  if (!is_dynamic && tokens.size() > MAX_INPUT_LENGTH) {
+    throw std::invalid_argument("Input exceeds the largest static prefill stage");
+  }
   if (!is_dynamic && (support_history || prefill_mask) && !support_mtp) {
     const int cached = support_history ? std::max(0, history_length - 1) : 0;
-    if (tokens.size() <= 0 || tokens.size() >= SEQLEN - cached ||
-        (!support_history && tokens.size() > MAX_INPUT_LENGTH)) {
+    if (tokens.size() <= 0 || tokens.size() >= SEQLEN - cached) {
       throw std::invalid_argument("Invalid static prompt length or context full");
     }
   }
@@ -1366,102 +1364,97 @@ bm_device_mem_t Qwen3_5::decode_hidden(bm_device_mem_t hidden,
 }
 
 bm_device_mem_t Qwen3_5::static_prefill(const int *position_ids) {
-  const int cached = support_history ? std::max(0, history_length - 1) : 0;
-  if (token_length <= 0 || token_length >= SEQLEN - cached) {
+  const int past = support_history ? std::max(0, history_length - 1) : 0;
+  if (token_length <= 0 || token_length > MAX_INPUT_LENGTH ||
+      token_length >= SEQLEN - past) {
     throw std::runtime_error("Invalid static prefill length");
   }
   const size_t row_bytes = HIDDEN_SIZE * sizeof(uint16_t);
   auto *first = net_blocks.front();
   std::vector<bm_tensor_t> inputs, outputs;
-  int count = 0;
-  for (int start = 0; start < token_length; start += count) {
-    count = std::min(token_length - start, MAX_INPUT_LENGTH);
-    const int past = cached + start;
-    int len = 0;
-    for (int s = 0; s < first->stage_num; ++s) {
-      const int n = first->stages[s].input_shapes[0].dims[1];
-      if (n >= count && (!len || n < len)) {
-        len = n;
-      }
-    }
-    if (!len || len > MAX_INPUT_LENGTH) {
-      throw std::runtime_error("No static prefill stage covers the input");
-    }
-    std::vector<int> pos(3 * len, 0);
-    for (int r = 0; r < 3; ++r) {
-      std::copy_n(position_ids + r * token_length + start, count,
-                  pos.data() + r * len);
-    }
-    const int capacity = past ? SEQLEN : 0;
-    const size_t width = capacity + len;
-    std::vector<uint16_t> mask(len * width, mask_value);
-    for (int r = 0; r < count; ++r) {
-      auto row = mask.data() + r * width;
-      std::fill_n(row, past, 0);
-      std::fill(row + capacity, row + capacity + r + 1, 0);
-    }
-    for (int i = 0; i < NUM_LAYERS; ++i) {
-      const bool fa = is_FA(i);
-      auto *net = fa && past ? net_blocks_kv[i] : net_blocks[i];
-      if (!net || (!fa && net->input_num != (support_history ? 3 : 2))) {
-        throw std::runtime_error(
-            "Missing or incompatible static prefill block");
-      }
-      // Stage order is local to the network, not a cross-network ABI.
-      int s = 0;
-      while (s < net->stage_num &&
-             net->stages[s].input_shapes[0].dims[1] != len) {
-        ++s;
-      }
-      if (s == net->stage_num) {
-        throw std::runtime_error("Missing matching static prefill stage");
-      }
-      init_tensors(net, inputs, outputs, s);
-      auto &input = inputs[0].device_mem;
-      // Finish the previous layer's cache copies before reusing shared stage memory.
-      if (bm_thread_sync(bm_handle) != BM_SUCCESS) {
-        throw std::runtime_error("Failed to synchronize static prefill inputs");
-      }
-      bm_memcpy_d2d_byte(bm_handle, input, 0, dev_buffer,
-                         (i == 0 ? start : 0) * row_bytes, len * row_bytes);
-      outputs[0].device_mem = dev_buffer;
-      if (fa) {
-        if (net->input_num != (past ? 5 : 3) ||
-            inputs[2].shape.dims[3] != static_cast<int>(width) ||
-            (past && inputs[3].shape.dims[1] != capacity)) {
-          throw std::runtime_error("Invalid static FA mask or history shape");
-        }
-        bm_memcpy_s2d_partial(bm_handle, inputs[1].device_mem, pos.data(),
-                              pos.size() * sizeof(int));
-        bm_memcpy_s2d_partial(bm_handle, inputs[2].device_mem, mask.data(),
-                              mask.size() * sizeof(uint16_t));
-        if (past) {
-          inputs[3].device_mem = past_key[i];
-          inputs[4].device_mem = past_value[i];
-        }
-      } else if (past) {
-        d2d(inputs[1].device_mem, past_value[i]);
-        d2d(inputs[2].device_mem, past_key[i]);
-      } else {
-        empty(bm_handle, inputs[1].device_mem);
-        if (support_history) {
-          empty(bm_handle, inputs[2].device_mem);
-        }
-      }
-      net_launch(net, inputs, outputs);
-      if (fa) {
-        bm_memcpy_d2d_byte(bm_handle, past_key[i], past * KV_BYTES,
-                           outputs[1].device_mem, 0, count * KV_BYTES);
-        bm_memcpy_d2d_byte(bm_handle, past_value[i], past * KV_BYTES,
-                           outputs[2].device_mem, 0, count * KV_BYTES);
-      } else {
-        d2d(past_key[i], outputs[1].device_mem);
-        d2d(past_value[i], inputs[1].device_mem);
-      }
+  int len = 0;
+  for (int s = 0; s < first->stage_num; ++s) {
+    const int n = first->stages[s].input_shapes[0].dims[1];
+    if (n >= token_length && (!len || n < len)) {
+      len = n;
     }
   }
-  history_length = cached + token_length + 1;
-  return bm_mem_from_device(dev_buffer.u.device.device_addr + (count - 1) * row_bytes,
+  if (!len || len > MAX_INPUT_LENGTH) {
+    throw std::runtime_error("No static prefill stage covers the input");
+  }
+  std::vector<int> pos(3 * len, 0);
+  for (int r = 0; r < 3; ++r) {
+    std::copy_n(position_ids + r * token_length, token_length,
+                pos.data() + r * len);
+  }
+  const int capacity = past ? SEQLEN : 0;
+  const size_t width = capacity + len;
+  std::vector<uint16_t> mask(len * width, mask_value);
+  for (int r = 0; r < token_length; ++r) {
+    auto row = mask.data() + r * width;
+    std::fill_n(row, past, 0);
+    std::fill(row + capacity, row + capacity + r + 1, 0);
+  }
+  for (int i = 0; i < NUM_LAYERS; ++i) {
+    const bool fa = is_FA(i);
+    auto *net = fa && past ? net_blocks_kv[i] : net_blocks[i];
+    if (!net || (!fa && net->input_num != (support_history ? 3 : 2))) {
+      throw std::runtime_error(
+          "Missing or incompatible static prefill block");
+    }
+    // Stage order is local to the network, not a cross-network ABI.
+    int s = 0;
+    while (s < net->stage_num &&
+           net->stages[s].input_shapes[0].dims[1] != len) {
+      ++s;
+    }
+    if (s == net->stage_num) {
+      throw std::runtime_error("Missing matching static prefill stage");
+    }
+    init_tensors(net, inputs, outputs, s);
+    auto &input = inputs[0].device_mem;
+    // Finish the previous layer's cache copies before reusing shared stage memory.
+    if (bm_thread_sync(bm_handle) != BM_SUCCESS) {
+      throw std::runtime_error("Failed to synchronize static prefill inputs");
+    }
+    d2d(input, dev_buffer, 0, len * row_bytes);
+    outputs[0].device_mem = dev_buffer;
+    if (fa) {
+      if (net->input_num != (past ? 5 : 3) ||
+          inputs[2].shape.dims[3] != static_cast<int>(width) ||
+          (past && inputs[3].shape.dims[1] != capacity)) {
+        throw std::runtime_error("Invalid static FA mask or history shape");
+      }
+      bm_memcpy_s2d_partial(bm_handle, inputs[1].device_mem, pos.data(),
+                            pos.size() * sizeof(int));
+      bm_memcpy_s2d_partial(bm_handle, inputs[2].device_mem, mask.data(),
+                            mask.size() * sizeof(uint16_t));
+      if (past) {
+        inputs[3].device_mem = past_key[i];
+        inputs[4].device_mem = past_value[i];
+      }
+    } else if (past) {
+      d2d(inputs[1].device_mem, past_value[i]);
+      d2d(inputs[2].device_mem, past_key[i]);
+    } else {
+      empty(bm_handle, inputs[1].device_mem);
+      if (support_history) {
+        empty(bm_handle, inputs[2].device_mem);
+      }
+    }
+    net_launch(net, inputs, outputs);
+    if (fa) {
+      bm_memcpy_d2d_byte(bm_handle, past_key[i], past * KV_BYTES,
+                         outputs[1].device_mem, 0, token_length * KV_BYTES);
+      bm_memcpy_d2d_byte(bm_handle, past_value[i], past * KV_BYTES,
+                         outputs[2].device_mem, 0, token_length * KV_BYTES);
+    } else {
+      d2d(past_key[i], outputs[1].device_mem);
+      d2d(past_value[i], inputs[1].device_mem);
+    }
+  }
+  history_length = past + token_length + 1;
+  return bm_mem_from_device(dev_buffer.u.device.device_addr + (token_length - 1) * row_bytes,
                             row_bytes);
 }
 
