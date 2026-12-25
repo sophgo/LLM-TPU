@@ -8,6 +8,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "bmruntime_interface.h"
+#include "../core_dispatch.hpp"
+#include "../prefill_inputs.hpp"
 #include "memory.h"
 #include <algorithm>
 #include <assert.h>
@@ -32,7 +34,8 @@ typedef std::vector<std::vector<float>> ArrayFloat2D;
 class Qwen3_5 {
 public:
   void init(int devid, std::string model_path, std::string config_path = "",
-            bool do_sample = false, int repetition_window = 64);
+            bool do_sample = false, int repetition_window = 64,
+            uint32_t core_mask = 0);
   void deinit();
   void forward_embed(ArrayInt const &tokens);
   void forward_vit(const float *pixel_values, ArrayInt const &position_ids,
@@ -122,6 +125,8 @@ public:
   int repetition_window; // sliding window for repetition penalty
 
 private:
+  QwenCoreDispatch dispatch;
+  QwenPrefillInputs prefill_inputs;
   bm_handle_t bm_handle;
   void *p_bmrt;
   std::vector<const bm_net_info_t *> net_blocks;

@@ -48,7 +48,13 @@ public:
   ChatPipe(int devid, float video_ratio, float video_fps,
            const std::string &model_path, const std::string &config_path,
            bool do_sample = false, int repetition_window = 64);
-  ~ChatPipe() { model.deinit(); }
+  ~ChatPipe() {
+    try {
+      model.deinit();
+    } catch (const std::exception &e) {
+      std::cerr << "Qwen teardown failed: " << e.what() << '\n';
+    }
+  }
   // Main chat loop
   void chat();
   // Single inference: process one input and return; with prefill_only, only prefill without generating an answer

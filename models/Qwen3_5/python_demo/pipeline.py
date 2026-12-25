@@ -28,7 +28,7 @@ class Qwen3_5():
 
         # load model
         self.model = chat.Qwen3_5()
-        self.model.init(self.device, args.model_path)
+        self.model.init(self.device, args.model_path, getattr(args, 'core_mask', 0))
 
         # lora
         self.lora_path = getattr(args, 'lora', '') or ''
@@ -720,6 +720,9 @@ if __name__ == "__main__":
                         help='path to the processor file')
     parser.add_argument('--video_ratio', type=float, default=0.25, help='Set video ratio, default is 0.25')
     parser.add_argument('-d', '--devid', type=int, default=0, help='device ID to use')
+    parser.add_argument('--core_mask', type=lambda v: int(v, 0), default=0,
+                        help='CV84X6 contiguous mask: 0=AUTO, 0x6=cores 1,2; '
+                             'bm1684x/bm1688 must keep 0')
     parser.add_argument('-p', '--prompt', type=str, default=None,
                         help='If set, run programmatically (non-interactive): a single inference is performed using this prompt and then the program exits. Include @<path> to attach an image or video, or to read prompt text from a .txt/.md file.')
     parser.add_argument('--enable_sampling', action='store_true',

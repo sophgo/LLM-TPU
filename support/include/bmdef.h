@@ -54,6 +54,7 @@ typedef enum bm_runtime_flag_e {
   BM_RUNTIME_SHARE_DYNMEM = 1 << 2,   /*bit2: 0,no share; 1,share dyn mem*/
   BM_RUNTIME_SOC_CMDBUF_MEM = 1 << 3, /*bit3: 0,s2d sys mem for cmdbuf; 1,mmap ddr for cmdbuf, only support soc*/
   BM_RUNTIME_FREE_COEFF = 1 << 4,     /*bit4: 0,keep coeff in memory; 1,free coeff when bmodel is released*/
+  BM_RUNTIME_NEURON_MEM_IN_LOAD_BMODEL = 1 << 7, /* 加载时分配 BASIC 输入输出内存 */
 } bm_runtime_flag_t;
 
 /* flags for addr_mode */

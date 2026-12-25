@@ -107,6 +107,35 @@ cd build && cmake .. && make && cp pipeline .. && cd ..
 ./pipeline -m xxx.bmodel -c config
 ```
 
+### 多芯片与 CV84X6 选核
+
+- bm1684x、bm1688 不传 `--core_mask`（或设为 `0`）时保持 AUTO，并设置
+  `BM_RUNTIME_SHARE_MEM` 共享 neuron 工作区，行为与修改前一致。
+- cv84x6 可通过 `--core_mask` 指定连续核窗口，例如双核模型传 `0x3`、`0x6`、`0xc`，
+  分别表示 `(0,1)`、`(1,2)`、`(2,3)`；不传时由驱动自动分配。
+- 非零 `--core_mask` 仅支持 cv84x6；其他芯片传入非零掩码会明确报错，不会静默回退。
+- `python_demo` 与 `cpp_demo` 的 CMake 都会优先包含仓库的 `support/include`，
+  因此旧版 SDK 头文件没有 `BM_RUNTIME_NEURON_MEM_IN_LOAD_BMODEL` 时也能编译。
+
+CV84X6 上，普通和共享提示词示例的 Prefill 都使用实例私有的 position 和可选 mask。
+每个分块只上传一次，避免 CDMA 与上一层 LA 争写共享工作区；同一分块的所有 FA
+只读这份输入。分块之间复用前等待，不在每层等待。仍需保持一个实例单线程顺序调用，
+不得并发改写 KV。复制示例源码时请带上上一级的 `prefill_inputs.hpp`，普通示例还需
+`core_dispatch.hpp`。共享提示词示例维持上游接口，不提供选核选项。
+
+普通 Python 示例可用 `python3 test_core_mask.py MODEL --width 2` 比较 AUTO 和所有
+连续双核窗口。默认检查 32 个 ID，覆盖已知的第 21 个 ID 首差。若有独立保序参考，
+追加 `--reference verified_ids.json --tokens 188`，参考格式为 `[{"prompt": [...],
+"ids": [...]}]`（首条为 `who are you?` 的相同 16 个输入 ID）。不同
+模型或不同输入不应共用参考，仅比较窗口一致性不能证明推理正确。
+
+无需设备的输入缓冲回归（在仓库根目录执行）：
+
+```bash
+g++ -std=c++17 -Isupport/include models/Qwen3_5/tests/test_prefill_inputs.cpp -o /tmp/test_prefill_inputs
+/tmp/test_prefill_inputs
+```
+
 ## Advanced usage
 
 ### 1. Support for historical context
