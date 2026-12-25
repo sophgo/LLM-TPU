@@ -54,3 +54,5 @@ Notes:
   `llm_convert.py`.
 - Questions do not accumulate chat history; each question starts from the
   shared prompt's snapshot.
+- For static models, the prompt and each question must individually fit the
+  largest prefill stage, including template and visual tokens.

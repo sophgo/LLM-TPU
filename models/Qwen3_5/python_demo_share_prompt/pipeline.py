@@ -58,6 +58,8 @@ def main(args):
     model = chat.Qwen()
     model.init(args.devid, args.model_path, args.config_path, args.do_sample, args.rep_window)
     try:
+        if len(prefix) > model.input_limit():
+            raise ValueError(f'Shared prompt has {len(prefix)} tokens; limit: {model.input_limit()}')
         model.forward_prompt(prefix)
         print(f'Shared prompt: {len(prefix)} tokens. Each question is independent. /exit to quit.')
         while True:
@@ -70,8 +72,8 @@ def main(args):
             if not question or question in ('/clear', '/c', '/new'):
                 continue
             tokens = encode(tokenizer, question, question=True)
-            if not tokens or len(prefix) + len(tokens) >= model.SEQLEN:
-                print('Question does not fit the shared context.')
+            if not tokens or len(tokens) > model.input_limit():
+                print(f'Invalid question length: {len(tokens)} tokens; limit: {model.input_limit()}')
                 continue
             stream_answer(model, tokenizer, tokens)
     finally:

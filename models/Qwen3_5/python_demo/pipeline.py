@@ -390,7 +390,7 @@ class Qwen3_5():
         inputs = self.process(messages, media_type)
         token_len = inputs.input_ids.numel()
         max_input_tokens = self.model.SEQLEN - 1
-        if not self.model.support_history:
+        if not self.model.is_dynamic or not self.model.support_history:
             max_input_tokens = min(max_input_tokens, self.model.MAX_INPUT_LENGTH)
         if token_len > max_input_tokens:
             if media_type in ["image", "video"]:
@@ -535,7 +535,7 @@ class Qwen3_5():
         inputs = self.process(messages, media_type)
         token_len = inputs.input_ids.numel()
         max_input_tokens = self.model.SEQLEN - 1
-        if not self.model.support_history:
+        if not self.model.is_dynamic or not self.model.support_history:
             max_input_tokens = min(max_input_tokens, self.model.MAX_INPUT_LENGTH)
         if token_len > max_input_tokens:
             yield {"type": "notice",

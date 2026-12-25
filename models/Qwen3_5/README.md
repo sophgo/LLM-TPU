@@ -112,7 +112,7 @@ cd build && cmake .. && make && cp pipeline .. && cd ..
 ### 1. Support for historical context
 
 By default, the model does not support historical context; the `--use_history_kv` parameter is required;
-specify the maximum length processed per prefill with `--chunk_length`; if not specified, it defaults to 1/4 of seq_length. When the actual input exceeds it, multiple prefill runs are performed;
+for dynamic history models, `--chunk_length` defaults to 1/4 of seq_length. Longer inputs are processed in chunks;
 the history KV length is fixed at seq_length.
 
 As follows:
@@ -132,6 +132,7 @@ contents; any other `@<path>` attaches an image or video.
 #### Static multi-stage prefill
 
 Both `python_demo` and `cpp_demo` automatically select prefill stages based on the input length.
+Static inputs (including template and visual tokens) must fit the largest stage, even with history.
 
 ``` shell
 llm_convert.py -m /workspace/Qwen3.5/Qwen3.5-2B-int4-AutoRound -s 2048 -c bm1688 \
@@ -151,10 +152,8 @@ With `--use_history_kv`, the [Python](python_demo_share_prompt/) and
 its KV cache, convolution and recurrent states before each independent question.
 Both support the static stages above and dynamic history models. Python takes
 `--prompt FILE`; C++ accepts `--prompt "@file.txt"` or inline text.
-Shared mode uses the largest static stage that fits the remaining tokens.
-Below the smallest stage, it processes real tokens one at a time without
-sampling, so padding cannot change the linear-attention states. A smaller
-minimum stage reduces this tail cost.
+The shared prompt and each question must each fit one static stage. The demos
+right-pad to the smallest fitting stage and reject oversized inputs.
 
 ### 2. LLM-only mode (skip the vision tower)
 
