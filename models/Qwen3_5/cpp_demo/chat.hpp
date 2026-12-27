@@ -60,6 +60,8 @@ private:
                          bm_device_mem_t &input_mem, const int *position_id,
                          std::vector<uint16_t> &attention_mask,
                          int stage_idx = 0);
+  // fused single-net decode path (block_cache_fused): one launch per token
+  int forward_next_fused(ArrayInt const &position_ids);
   inline void d2d(bm_device_mem_t &dst, bm_device_mem_t &src, int offset = 0,
                   int size = 0);
   void init_by_names();
@@ -96,6 +98,17 @@ public:
   uint16_t mask_value;
   std::vector<int> visited_tokens;
   const int FA_INTERVAL = 4; // full attention interval
+  // fused decode net (block_cache_fused): when present, decode runs one
+  // launch per token through all layers instead of per-layer launches.
+  bool use_fused_decode = false;
+  const bm_net_info_t *net_cache_fused = nullptr;
+  // io index maps for the fused net, resolved in init_by_names
+  std::vector<int> fused_linear_conv_in;   // linear layer idx -> conv_state input index
+  std::vector<int> fused_linear_rec_in;    // linear layer idx -> recurrent_state input index
+  std::vector<int> fused_fa_hk_in;         // FA layer idx -> history_k input index
+  std::vector<int> fused_fa_hv_in;         // FA layer idx -> history_v input index
+  std::vector<int> fused_fa_k_out;         // FA layer idx -> new_k output index
+  std::vector<int> fused_fa_v_out;         // FA layer idx -> new_v output index
   struct VitCacheEntry { bm_device_mem_t mem; int num_tokens; };
   std::unordered_map<std::string, VitCacheEntry> vit_cache;
   std::list<std::string> vit_cache_order; // FIFO eviction order

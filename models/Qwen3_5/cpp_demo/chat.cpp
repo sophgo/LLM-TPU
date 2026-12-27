@@ -211,8 +211,15 @@ void Qwen3_5::init_by_names() {
   } else {
     support_history = false;
   }
-  // 2 nets for each block, one for cache
-  if (support_history) {
+  // fused decode net presence (resolved before free(net_names) below)
+  bool has_fused = is_exist("block_cache_fused", net_names, num_nets);
+  if (has_fused) {
+    // In fused mode block_cache_i nets are absent: block_cache_fused is the
+    // ONLY cache net, so after removing it the remaining block nets are one
+    // per layer (prefill only) -- no division by 2.
+    num_blocks--;
+    NUM_LAYERS = num_blocks;
+  } else if (support_history) {
     NUM_LAYERS = num_blocks / (2 + 1.0 / FA_INTERVAL);
   } else {
     NUM_LAYERS = num_blocks / 2;
@@ -224,17 +231,21 @@ void Qwen3_5::init_by_names() {
     // variant (block_kv_) is collected into net_blocks_kv below.
     std::string block_name = "block_" + std::to_string(i);
     auto cache_name = "block_cache_" + std::to_string(i);
+    bool has_cache = is_exist(cache_name.c_str(), net_names, num_nets);
     if ((!is_exist(block_name.c_str(), net_names, num_nets)) ||
-        (!is_exist(cache_name.c_str(), net_names, num_nets))) {
+        (!has_cache && !has_fused)) {
       NUM_LAYERS = i;
       printf("Warning: Only %d blocks found, total %d blocks.\n", NUM_LAYERS,
              num_blocks);
       break;
     }
     net_blocks.emplace_back(bmrt_get_network_info(p_bmrt, block_name.c_str()));
-    auto cache_net = bmrt_get_network_info(p_bmrt, cache_name.c_str());
+    const bm_net_info_t *cache_net = nullptr;
+    if (has_cache) {
+      cache_net = bmrt_get_network_info(p_bmrt, cache_name.c_str());
+    }
     net_blocks_cache.emplace_back(cache_net);
-    if (is_FA(i)) {
+    if (is_FA(i) && has_cache) {
       auto decode_stage_num = cache_net->stage_num;
       if (decode_stage_len.empty()) {
         for (int j = 0; j < decode_stage_num; j++) {
@@ -259,7 +270,68 @@ void Qwen3_5::init_by_names() {
       }
     }
   }
+  // ===== fused decode net (block_cache_fused), optional =====
+  // One launch per decode token through ALL layers (see
+  // Qwen3_5Converter.gen_fused_decode_mlir for the io layout contract):
+  //   in : 0 hidden, 1 position_ids, 2 attention_mask,
+  //        per linear layer (conv_state_i, recurrent_state_i),
+  //        per FA layer (history_k_i, history_v_i)
+  //   out: 0 hidden, per linear layer conv concat (same_addr pinned to the
+  //        conv_state input), per FA layer (k_cache_i, v_cache_i)
+  // Must run before free(net_names).
+  use_fused_decode = is_exist("block_cache_fused", net_names, num_nets);
   free(net_names);
+  if (use_fused_decode) {
+    net_cache_fused = bmrt_get_network_info(p_bmrt, "block_cache_fused");
+    // resolve state-input indices by name (names carry the layer index)
+    auto find_idx = [](char const **names, int num, const char *prefix) {
+      std::string p(prefix);
+      std::vector<int> idx;
+      for (int i = 0; i < num; i++) {
+        if (strncmp(names[i], p.c_str(), p.size()) == 0) {
+          idx.push_back(i);
+        }
+      }
+      // sort by the numeric suffix after the prefix
+      std::sort(idx.begin(), idx.end(), [&](int a, int b) {
+        return atoi(names[a] + p.size()) < atoi(names[b] + p.size());
+      });
+      return idx;
+    };
+    fused_linear_conv_in =
+        find_idx(net_cache_fused->input_names, net_cache_fused->input_num,
+                 "conv_state_");
+    fused_linear_rec_in =
+        find_idx(net_cache_fused->input_names, net_cache_fused->input_num,
+                 "recurrent_state_");
+    fused_fa_hk_in = find_idx(net_cache_fused->input_names,
+                              net_cache_fused->input_num, "history_k_");
+    fused_fa_hv_in = find_idx(net_cache_fused->input_names,
+                              net_cache_fused->input_num, "history_v_");
+    // FA new-K/V output indices are POSITIONAL (their names carry model
+    // paths, not the layer index): out layout = hidden, convs (per linear
+    // layer, in layer order), then (k, v) per FA layer in layer order.
+    // Mirrors Qwen3_5Converter.gen_fused_decode_mlir exactly.
+    int num_linear = 0, num_fa = 0;
+    for (int i = 0; i < NUM_LAYERS; i++) {
+      if (is_FA(i)) {
+        num_fa++;
+      } else {
+        num_linear++;
+      }
+    }
+    fused_fa_k_out.clear();
+    fused_fa_v_out.clear();
+    for (int f = 0; f < num_fa; f++) {
+      int base = 1 + num_linear + 2 * f;
+      fused_fa_k_out.push_back(base);
+      fused_fa_v_out.push_back(base + 1);
+    }
+    assert((int)fused_linear_conv_in.size() == num_linear);
+    assert((int)fused_fa_hk_in.size() == num_fa);
+    printf("Fused Decode: True (%d linear states, %d FA kv pairs)\n",
+           (int)fused_linear_conv_in.size(), (int)fused_fa_k_out.size());
+  }
   if (net_embed_cache->output_dtypes[0] == BM_FLOAT16) {
     mask_value = 0xF0E2; // float16
   } else if (net_embed_cache->output_dtypes[0] == BM_BFLOAT16) {
@@ -276,7 +348,15 @@ void Qwen3_5::init_by_names() {
   lmhead_with_topk = net_lm->stages[0].output_shapes[0].dims[1] == 1;
   MAX_INPUT_LENGTH = net_embed->stages[0].input_shapes[0].dims[1];
   HIDDEN_SIZE = net_lm->stages[0].input_shapes[0].dims[1];
-  SEQLEN = net_blocks_cache[FA_INTERVAL - 1]->stages[0].input_shapes[3].dims[1];
+  if (use_fused_decode) {
+    // fused net: SEQLEN from the first FA history_k input shape,
+    // KV_BYTES from the first FA new_k output mem
+    SEQLEN = net_cache_fused->stages[0]
+                 .input_shapes[fused_fa_hk_in[0]]
+                 .dims[1];
+  } else {
+    SEQLEN = net_blocks_cache[FA_INTERVAL - 1]->stages[0].input_shapes[3].dims[1];
+  }
   if (has_vit) {
     MAX_PATCHES = net_vit->stages[0].input_shapes[0].dims[0];
     MAX_PIXELS = MAX_PATCHES * 16 * 16;
@@ -293,8 +373,13 @@ void Qwen3_5::init_by_names() {
     MAX_PIXELS = 0;
     VIT_DIMS = 0;
   }
-  KV_BYTES = bm_mem_get_device_size(
-      net_blocks_cache[FA_INTERVAL - 1]->stages[0].output_mems[1]);
+  if (use_fused_decode) {
+    KV_BYTES = bm_mem_get_device_size(
+        net_cache_fused->stages[0].output_mems[fused_fa_k_out[0]]);
+  } else {
+    KV_BYTES = bm_mem_get_device_size(
+        net_blocks_cache[FA_INTERVAL - 1]->stages[0].output_mems[1]);
+  }
 
   printf("Num Layers:%d\n", NUM_LAYERS);
   if (has_vit) {
@@ -339,19 +424,47 @@ void Qwen3_5::init(int dev_id, std::string model_path, std::string config_path,
   // kv cache
   past_key.resize(NUM_LAYERS);
   past_value.resize(NUM_LAYERS);
-  for (int i = 0; i < NUM_LAYERS; i++) {
-    if (is_FA(i)) {
-      // only init kv cache for layers with kv
-      past_key[i] = net_blocks_cache[i]->stages[0].input_mems[3];
-      past_value[i] = net_blocks_cache[i]->stages[0].input_mems[4];
-    } else {
-      // reuse key as conv state
-      past_key[i] = net_blocks_cache[i]->stages[0].input_mems[1];
-      // reuse value as recurrent state
-      past_value[i] = net_blocks_cache[i]->stages[0].input_mems[2];
+  if (use_fused_decode) {
+    // Fused single-net decode: alias every state onto the fused net's
+    // io_alone input mems (layout indices were resolved in init_by_names).
+    // FA layer order within fused_fa_hk_in: layer 3, 7, 11, ... (is_FA(i)).
+    int fa_pos = 0;
+    int lin_pos = 0;
+    for (int i = 0; i < NUM_LAYERS; i++) {
+      if (is_FA(i)) {
+        assert(fa_pos < (int)fused_fa_hk_in.size());
+        past_key[i] =
+            net_cache_fused->stages[0].input_mems[fused_fa_hk_in[fa_pos]];
+        past_value[i] =
+            net_cache_fused->stages[0].input_mems[fused_fa_hv_in[fa_pos]];
+        fa_pos++;
+      } else {
+        assert(lin_pos < (int)fused_linear_conv_in.size());
+        // reuse key as conv state, value as recurrent state
+        past_key[i] =
+            net_cache_fused->stages[0].input_mems[fused_linear_conv_in[lin_pos]];
+        past_value[i] =
+            net_cache_fused->stages[0].input_mems[fused_linear_rec_in[lin_pos]];
+        lin_pos++;
+      }
+      empty(bm_handle, past_key[i]);
+      empty(bm_handle, past_value[i]);
     }
-    empty(bm_handle, past_key[i]);
-    empty(bm_handle, past_value[i]);
+  } else {
+    for (int i = 0; i < NUM_LAYERS; i++) {
+      if (is_FA(i)) {
+        // only init kv cache for layers with kv
+        past_key[i] = net_blocks_cache[i]->stages[0].input_mems[3];
+        past_value[i] = net_blocks_cache[i]->stages[0].input_mems[4];
+      } else {
+        // reuse key as conv state
+        past_key[i] = net_blocks_cache[i]->stages[0].input_mems[1];
+        // reuse value as recurrent state
+        past_value[i] = net_blocks_cache[i]->stages[0].input_mems[2];
+      }
+      empty(bm_handle, past_key[i]);
+      empty(bm_handle, past_value[i]);
+    }
   }
 
   if (!support_history) {
@@ -990,6 +1103,9 @@ int Qwen3_5::select_decode_stage() {
 }
 
 int Qwen3_5::forward_next(ArrayInt const &position_ids) {
+  if (use_fused_decode) {
+    return forward_next_fused(position_ids);
+  }
   int stage = select_decode_stage();
   int real_len = decode_stage_len.empty() ? SEQLEN : decode_stage_len[stage];
 
@@ -1028,6 +1144,75 @@ int Qwen3_5::forward_next(ArrayInt const &position_ids) {
   // forward lmhead
   init_tensors(net_lm, in_tensors, out_tensors);
   in_tensors[0].device_mem = out_mem;
+  out_tensors[0].device_mem = dev_buffer;
+  net_launch(net_lm, in_tensors, out_tensors);
+
+  token = generate(dev_buffer);
+  visited_tokens[token_length] = token;
+  token_length++;
+  history_length++;
+  return token;
+}
+
+// Fused single-net decode path: ONE launch for all NUM_LAYERS layers.
+// IO layout mirrors Qwen3_5Converter.gen_fused_decode_mlir:
+//   in : 0 hidden, 1 position_ids, 2 attention_mask,
+//        per linear layer (conv_state_i, recurrent_state_i),
+//        per FA layer (history_k_i, history_v_i)
+//   out: 0 hidden, per linear layer conv concat (same_addr in-place),
+//        per FA layer (k_cache_i, v_cache_i) -- redirected at launch to
+//        past_key/past_value + token_offset, exactly like net_launch_decode.
+// The conv/recurrent states are the net's own io_alone input mems (aliased
+// by past_key/past_value), updated in place by ConcatSlice / the
+// RecurrentGatedDeltaRule kernel: zero copies on the host side.
+int Qwen3_5::forward_next_fused(ArrayInt const &position_ids) {
+  int real_len = SEQLEN; // single stage
+  std::vector<uint16_t> attention_mask(real_len + 1, 0);
+  for (int i = history_length - 1; i < real_len; i++) {
+    attention_mask[i] = mask_value;
+  }
+  assert(position_ids.size() == 3);
+  const int *p_ids = position_ids.data();
+
+  // embedding for the current token
+  std::vector<bm_tensor_t> in_tensors;
+  std::vector<bm_tensor_t> out_tensors;
+  init_tensors(net_embed_cache, in_tensors, out_tensors);
+  int token = visited_tokens[token_length - 1];
+  bm_memcpy_s2d(bm_handle, in_tensors[0].device_mem, (void *)&token);
+  net_launch(net_embed_cache, in_tensors, out_tensors);
+  auto hidden_mem = out_tensors[0].device_mem;
+
+  // ===== build fused net tensors =====
+  init_tensors(net_cache_fused, in_tensors, out_tensors);
+  // hidden / position_ids / attention_mask
+  in_tensors[0].device_mem = hidden_mem;
+  bm_memcpy_s2d(bm_handle, in_tensors[1].device_mem, (void *)p_ids);
+  bm_memcpy_s2d(bm_handle, in_tensors[2].device_mem,
+                (void *)attention_mask.data());
+  // conv/recurrent/history state inputs keep their default device mems
+  // (they ARE past_key/past_value, updated in place by the net)
+
+  // redirect per-FA new K/V outputs into the kv cache at the current slot
+  int token_offset = (history_length - 1) * KV_BYTES;
+  int fa_pos = 0;
+  for (int idx = 0; idx < NUM_LAYERS; idx++) {
+    if (is_FA(idx)) {
+      assert(fa_pos < (int)fused_fa_k_out.size());
+      out_tensors[fused_fa_k_out[fa_pos]].device_mem = bm_mem_from_device(
+          past_key[idx].u.device.device_addr + token_offset, KV_BYTES);
+      out_tensors[fused_fa_v_out[fa_pos]].device_mem = bm_mem_from_device(
+          past_value[idx].u.device.device_addr + token_offset, KV_BYTES);
+      fa_pos++;
+    }
+  }
+
+  // ===== ONE launch for all layers =====
+  net_launch(net_cache_fused, in_tensors, out_tensors);
+
+  // lmhead on the fused net's hidden output
+  init_tensors(net_lm, in_tensors, out_tensors);
+  in_tensors[0].device_mem = net_cache_fused->stages[0].output_mems[0];
   out_tensors[0].device_mem = dev_buffer;
   net_launch(net_lm, in_tensors, out_tensors);
 
