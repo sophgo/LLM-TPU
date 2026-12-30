@@ -836,7 +836,11 @@ bm_device_mem_t Qwen3_5::static_prefill(const int *position_ids) {
     for (int i = 0; i < NUM_LAYERS; ++i) {
       const bool fa = is_FA(i);
       auto *net = fa && past ? net_blocks_kv[i] : net_blocks[i];
-      if (!net || (!fa && net->input_num != (support_history ? 3 : 2))) {
+      // A linear-attention block may carry up to two padding inputs after its
+      // base inputs: attn_mask and conv_sel.
+      const int linear_inputs = support_history ? 3 : 2;
+      if (!net ||
+          (!fa && (net->input_num < linear_inputs || net->input_num > linear_inputs + 2))) {
         throw std::runtime_error(
             "Missing or incompatible static prefill block");
       }
@@ -873,6 +877,50 @@ bm_device_mem_t Qwen3_5::static_prefill(const int *position_ids) {
         dispatch.clear(inputs[1].device_mem);
         if (support_history) {
           dispatch.clear(inputs[2].device_mem);
+        }
+      }
+      if (!fa && net->input_num > linear_inputs) {
+        // Static linear-attention block with padding inputs. 1.0f is 0x3F80 and
+        // 0.0f is 0x0000 in both f16 and bf16.
+        const auto &shapes = net->stages[s].input_shapes;
+        auto &mask_input = inputs[linear_inputs];
+        if (mask_input.dtype != BM_FLOAT16 && mask_input.dtype != BM_BFLOAT16) {
+          throw std::runtime_error("Invalid static linear-attention mask type");
+        }
+        // attn_mask: 1 for this chunk's valid tokens, 0 for the padded tail.
+        const int mask_len = shapes[linear_inputs].dims[1];
+        if (shapes[linear_inputs].dims[2] != 1 || mask_len != len) {
+          throw std::runtime_error("Invalid static linear-attention mask shape");
+        }
+        std::vector<uint16_t> mask(mask_len, 0);
+        std::fill_n(mask.begin(), std::min(mask_len, count), 0x3F80);
+        bm_memcpy_s2d(bm_handle, mask_input.device_mem, (void *)mask.data());
+        if (net->input_num > linear_inputs + 1) {
+          // conv_sel: [1, kw, width] one-hot selector so conv_states picks the
+          // last kw *valid* tokens. width == len addresses the new tokens only;
+          // width == kw + len addresses [previous conv state | new tokens], so
+          // a zero previous state reproduces the implicit left zero-pad.
+          const auto &sel_shape = shapes[linear_inputs + 1];
+          const int kw = sel_shape.dims[1];
+          const int width = sel_shape.dims[2];
+          std::vector<uint16_t> sel(kw * width, 0);
+          if (width == len) {
+            for (int j = 0; j < kw; ++j) {
+              const int pos = count - kw + j;
+              if (pos >= 0)
+                sel[j * width + pos] = 0x3F80;
+            }
+          } else if (width == kw + len) {
+            for (int j = 0; j < kw; ++j) {
+              const int pos = count + j;
+              if (pos < width)
+                sel[j * width + pos] = 0x3F80;
+            }
+          } else {
+            throw std::runtime_error("Invalid static conv selector shape");
+          }
+          bm_memcpy_s2d(bm_handle, inputs[linear_inputs + 1].device_mem,
+                        (void *)sel.data());
         }
       }
       net_launch(net, inputs, outputs);
@@ -967,6 +1015,29 @@ int Qwen3_5::forward_first(ArrayInt const &position_ids) {
     } else {
       if (is_dynamic) {
         in_tensors[0].shape.dims[1] = token_length;
+      } else if (net_blocks[idx]->input_num > 2) {
+        // static linear-attention block: per-token padding mask
+        // (1 for the real tokens, 0 for the padded tail).
+        // 1.0f is 0x3F80 and 0.0f is 0x0000 in both f16 and bf16.
+        auto &mask_net = net_blocks[idx];
+        int mask_len = mask_net->stages[0].input_shapes[2].dims[1];
+        int n_valid = std::min(mask_len, token_length);
+        std::vector<uint16_t> mask(mask_len, 0);
+        std::fill(mask.begin(), mask.begin() + n_valid, 0x3F80);
+        bm_memcpy_s2d(bm_handle, in_tensors[2].device_mem, (void *)mask.data());
+        // conv_sel: [1, 4, mask_len] one-hot selector so conv_states picks the
+        // last 4 *valid* tokens; row j is hot at n_valid - 4 + j (all zero row
+        // when n_valid < 4 reproduces the implicit left zero-pad).
+        if (net_blocks[idx]->input_num > 3) {
+          int kw = net_blocks[idx]->stages[0].input_shapes[3].dims[1];
+          std::vector<uint16_t> sel(kw * mask_len, 0);
+          for (int j = 0; j < kw; j++) {
+            int pos = n_valid - kw + j;
+            if (pos >= 0)
+              sel[j * mask_len + pos] = 0x3F80;
+          }
+          bm_memcpy_s2d(bm_handle, in_tensors[3].device_mem, (void *)sel.data());
+        }
       }
       dispatch.clear(in_tensors[1].device_mem); // 循环状态
     }
