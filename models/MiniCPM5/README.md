@@ -24,7 +24,7 @@ This section describes how to compile the model into a bmodel.
 
 #### 1. Download the Model
 
-The int4 checkpoint published as `MiniCPM5-15B-A2.5B-GPTQ` stores AWQ-format weights (`quant_method: awq` in its `config.json`); `--quantize auto` compiles it as w4f16.
+> Note: the official int4 checkpoint is published under the name `MiniCPM5-15B-A2.5B-GPTQ`, but its weights are actually in **AWQ** format: `config.json` has `"quant_method": "awq"` (4-bit, group size 128) and the tensors are `qweight / scales / qzeros`. The `GPTQ` in the directory name is historical only — no conversion is needed. `--quantize auto` detects AWQ and compiles it as **w4f16**, so just pass the checkpoint directory as downloaded.
 
 ``` shell
 git lfs install
