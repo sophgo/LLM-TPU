@@ -20,6 +20,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <random>
+#include <filesystem>
 #include <stdio.h>
 #include <vector>
 
@@ -89,6 +90,8 @@ public:
   int token_length;
   int SEQLEN;
   int MAX_INPUT_LENGTH;
+  int PREFILL_LEN;   // sequence length of the prefill block (block_0 input)
+  int MASK_LEN;      // prefill attention mask side length
   int PREFILL_KV_LENGTH;
   int NUM_LAYERS;
   bool lmhead_with_topk;
@@ -117,6 +120,13 @@ private:
   std::vector<const bm_net_info_t *> net_blocks_kv;
   const bm_net_info_t *net_embed;
   const bm_net_info_t *net_embed_cache;
+  // Host-side token embedding (EMBED_BIN=<raw f16 [vocab,hidden] file>).
+  // The embedding net's 540MB IO lands on the NPU base address and poisons the
+  // next launch on cv84x6, so the lookup is done on the CPU instead.
+  bool host_embed = false;
+  int embed_dim = 0;
+  std::vector<uint16_t> embed_table;
+  std::vector<uint16_t> embed_buf;
   const bm_net_info_t *net_lm, *net_greedy_head, *net_sample_head;
   bm_device_mem_t dev_buffer;
   std::vector<bm_device_mem_t> past_key;
@@ -142,11 +152,36 @@ void MiniCPM5::init_by_names() {
   net_embed = bmrt_get_network_info(p_bmrt, "embedding");
   net_embed_cache = bmrt_get_network_info(p_bmrt, "embedding_cache");
   net_lm = bmrt_get_network_info(p_bmrt, "lm_head");
+  const char *emb_bin = getenv("EMBED_BIN");
+  if (emb_bin && !net_embed) {
+    FILE *fp = fopen(emb_bin, "rb");
+    if (!fp) {
+      std::cerr << "cannot open EMBED_BIN " << emb_bin << std::endl;
+      throw std::runtime_error("EMBED_BIN open failed");
+    }
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    embed_table.resize(sz / 2);
+    if (fread(embed_table.data(), 2, embed_table.size(), fp) != embed_table.size()) {
+      std::cerr << "short read on EMBED_BIN" << std::endl;
+      throw std::runtime_error("EMBED_BIN read failed");
+    }
+    fclose(fp);
+    host_embed = true;
+    printf("host embedding: %ld f16 values from %s\n", (long)embed_table.size(), emb_bin);
+  }
   const char **net_names = nullptr;
   auto num_nets = bmrt_get_network_number(p_bmrt);
   bmrt_get_network_names(p_bmrt, &net_names);
   net_greedy_head = nullptr;
-  auto num_blocks = num_nets - 3; // 3 nets are embed, lm_head, embedding_cache
+  // embedding_cache is optional: the 1-token gather over a 130k x 2048 table
+  // hangs on cv84x6, so the decode token uses the prefill embedding net with a
+  // one-token padded buffer instead (see forward_next).
+  // with host-side embedding there is no embedding net in the bmodel:
+  // nets = NUM_LAYERS prefill blocks + NUM_LAYERS cache blocks + lm_head
+  auto num_blocks = host_embed ? (num_nets - 1 - (net_embed_cache ? 1 : 0))
+                               : (num_nets - 2 - (net_embed_cache ? 1 : 0));
   if (is_exist("greedy_head", net_names, num_nets)) {
     net_greedy_head = bmrt_get_network_info(p_bmrt, "greedy_head");
     num_blocks--; // greedy_head is not a block
@@ -180,16 +215,30 @@ void MiniCPM5::init_by_names() {
     }
   }
   free(net_names);
-  if (net_embed_cache->output_dtypes[0] == BM_FLOAT16) {
+  const bm_net_info_t *dtype_net = net_embed_cache ? net_embed_cache
+                                   : (net_embed ? net_embed : net_blocks[0]);
+  if (dtype_net->output_dtypes[0] == BM_FLOAT16) {
     mask_value = 0xF0E2; // float16
-  } else if (net_embed_cache->output_dtypes[0] == BM_BFLOAT16) {
+  } else if (dtype_net->output_dtypes[0] == BM_BFLOAT16) {
     mask_value = 0xC61C; // -9984 by bfloat16
   } else {
     std::cerr << "\nError: Invalid attention dtype\n";
     std::cerr << "Supported dtype are 'BM_FLOAT16' or 'BM_BFLOAT16'\n";
     throw std::runtime_error("Invalid attention dtype");
   }
-  MAX_INPUT_LENGTH = net_embed->stages[0].input_shapes[0].dims[1];
+  MAX_INPUT_LENGTH = net_embed ? net_embed->stages[0].input_shapes[0].dims[1] : 0;
+  // The prefill blocks fix their own sequence length; use it for the position
+  // buffer and the mask so a model whose embedding was converted with another
+  // sequence length still works.
+  PREFILL_LEN = net_blocks[0]->stages[0].input_shapes[0].dims[1];
+  if (!MAX_INPUT_LENGTH) MAX_INPUT_LENGTH = PREFILL_LEN;
+  embed_dim = net_blocks[0]->stages[0].input_shapes[0].dims[2];
+  if (host_embed && embed_table.size() % embed_dim != 0) {
+    std::cerr << "EMBED_BIN size is not a multiple of hidden " << embed_dim << std::endl;
+    throw std::runtime_error("EMBED_BIN shape mismatch");
+  }
+  MASK_LEN = prefill_mask ? net_blocks[0]->stages[0].input_shapes[2].dims[3]
+                          : PREFILL_LEN;
   SEQLEN = net_blocks_cache[0]->stages[0].input_shapes[3].dims[1];
   support_history = !net_blocks_kv.empty(); // with kv cache
   history_length = 0;
@@ -223,10 +272,36 @@ void MiniCPM5::init(const std::vector<int> &devices, std::string model_path) {
   p_bmrt = bmrt_create_ex(handles.data(), handles.size());
 #endif
   assert(NULL != p_bmrt);
-  bmrt_set_flags(p_bmrt, BM_RUNTIME_SHARE_MEM);
-  // load bmodel
+  // BM_RUNTIME_SHARE_MEM forces core_mask=1 inside tpu-runtime, which turns a
+  // 4-core launch into a single-core dispatch while the MoE expert kernel still
+  // syncs 4 cores -> the second block launch deadlocks (wait api timeout).
+  if (!getenv("CHAT_SHARE_MEM")) {
+    // keep default (no share)
+  } else {
+    bmrt_set_flags(p_bmrt, BM_RUNTIME_SHARE_MEM);
+  }
+  // load bmodel: accept a combined .bmodel file or a directory that holds
+  // one bmodel per net (embedding/, block_0/, block_cache_0/, ...). Older
+  // libsophon (<= 0.4.15) only accepts files, so a directory is expanded here.
   std::cout << "Model [" << model_path.c_str() << "] loading .... ";
-  bool ret = bmrt_load_bmodel(p_bmrt, model_path.c_str());
+  bool ret = true;
+  if (std::filesystem::is_directory(model_path)) {
+    std::vector<std::string> files;
+    for (auto &e : std::filesystem::recursive_directory_iterator(model_path)) {
+      if (e.is_regular_file() && e.path().extension() == ".bmodel")
+        files.push_back(e.path().string());
+    }
+    std::sort(files.begin(), files.end());
+    for (auto &f : files) {
+      if (!bmrt_load_bmodel(p_bmrt, f.c_str())) {
+        std::cerr << "failed to load " << f << std::endl;
+        ret = false;
+        break;
+      }
+    }
+  } else {
+    ret = bmrt_load_bmodel(p_bmrt, model_path.c_str());
+  }
   assert(true == ret);
   std::cout << "Done!" << std::endl;
   print_devmem_info(handles[0]);
@@ -241,8 +316,9 @@ void MiniCPM5::init(const std::vector<int> &devices, std::string model_path) {
   kv_bytes =
       bm_mem_get_device_size(net_blocks_cache[0]->stages[0].output_mems[1]);
 
-  auto buffer_size =
-      bm_mem_get_device_size(net_embed->stages[0].output_mems[0]);
+  auto buffer_size = net_embed
+                         ? bm_mem_get_device_size(net_embed->stages[0].output_mems[0])
+                         : (size_t)PREFILL_LEN * embed_dim * 2;
   bm_malloc_device_byte(bm_handle, &dev_buffer, buffer_size);
 
   // kv cache
@@ -468,11 +544,10 @@ int MiniCPM5::forward_first(std::vector<int> &tokens) {
   if (support_history) {
     return forward_first_with_kv(tokens);
   }
-  std::vector<int> position_id(MAX_INPUT_LENGTH, 0);
+  std::vector<int> position_id(PREFILL_LEN, 0);
   std::vector<uint16_t> attention_mask;
   if (prefill_mask) {
-    attention_mask.resize(MAX_INPUT_LENGTH * MAX_INPUT_LENGTH,
-                                         mask_value);
+    attention_mask.resize((size_t)MASK_LEN * MASK_LEN, mask_value);
   }
   std::fill(visited_tokens.begin(), visited_tokens.end(), 0);
   std::copy(tokens.begin(), tokens.end(), visited_tokens.data());
@@ -492,38 +567,62 @@ int MiniCPM5::forward_first(std::vector<int> &tokens) {
     } else {
       for (int i = 0; i < token_length; i++) {
         for (int j = 0; j <= i; j++) {
-          attention_mask[i * MAX_INPUT_LENGTH + j] = 0;
+          attention_mask[i * MASK_LEN + j] = 0;
         }
       }
     }
   }
 
   // forward embeding
-  auto in_mem = net_embed->stages[0].input_mems[0];
-  auto out_mem = net_embed->stages[0].output_mems[0];
-  empty(bm_handle, in_mem);
-  bm_memcpy_s2d_partial(bm_handle, in_mem, (void *)tokens.data(),
-                        token_length * sizeof(int));
-  net_launch(net_embed);
-  d2d(dev_buffer, out_mem, 0, bm_mem_get_device_size(out_mem));
-  out_mem = dev_buffer;
+  bm_device_mem_t out_mem;
+  bool emb_inplace = false;
+  if (host_embed) {
+    // CPU gather: table[token] -> block_0's input buffer (pad the tail with 0)
+    embed_buf.assign((size_t)PREFILL_LEN * embed_dim, 0);
+    size_t vocab = embed_table.size() / embed_dim;
+    for (int i = 0; i < token_length; i++) {
+      int t = tokens[i];
+      if (t < 0 || (size_t)t >= vocab) {
+        std::cerr << "token " << t << " out of vocabulary " << vocab << std::endl;
+        throw std::runtime_error("token out of range");
+      }
+      memcpy(&embed_buf[(size_t)i * embed_dim],
+             &embed_table[(size_t)t * embed_dim], (size_t)embed_dim * 2);
+    }
+    out_mem = net_blocks[0]->stages[0].input_mems[0];
+    bm_memcpy_s2d(bm_handle, out_mem, embed_buf.data());
+    emb_inplace = true;
+  } else {
+    auto in_mem = net_embed->stages[0].input_mems[0];
+    out_mem = net_embed->stages[0].output_mems[0];
+    empty(bm_handle, in_mem);
+    bm_memcpy_s2d_partial(bm_handle, in_mem, (void *)tokens.data(),
+                          token_length * sizeof(int));
+    net_launch(net_embed);
+    d2d(dev_buffer, out_mem, 0, bm_mem_get_device_size(out_mem));
+    out_mem = dev_buffer;
+  }
 
   // forward blocks
-  empty_net(bm_handle, net_blocks[0]);
+  // With host-side embedding block_0's input buffer already holds the token
+  // embeddings; zeroing it here would feed an all-zero prompt to layer 0.
+  if (!emb_inplace) {
+    empty_net(bm_handle, net_blocks[0]);
+  }
   for (int idx = 0; idx < NUM_LAYERS; idx++) {
     auto &in0_mem = net_blocks[idx]->stages[0].input_mems[0];
     auto &in1_mem = net_blocks[idx]->stages[0].input_mems[1];
     auto &in2_mem = net_blocks[idx]->stages[0].input_mems[2];
     if (!is_same_addr || idx == 0) {
-      // in-place compute
-      d2d(in0_mem, out_mem, 0, token_length * hidden_bytes);
-    }
-    if (idx == 0) {
-      // only first time need copy
-      bm_memcpy_s2d(bm_handle, in1_mem, (void *)position_id.data());
-      if (prefill_mask) {
-        bm_memcpy_s2d(bm_handle, in2_mem, (void *)attention_mask.data());
+      // in-place compute (host embedding already wrote block_0's input)
+      if (!(emb_inplace && idx == 0)) {
+        d2d(in0_mem, out_mem, 0, token_length * hidden_bytes);
       }
+    }
+    // every block is a separate bmodel with its own position/mask buffers
+    bm_memcpy_s2d(bm_handle, in1_mem, (void *)position_id.data());
+    if (prefill_mask) {
+      bm_memcpy_s2d(bm_handle, in2_mem, (void *)attention_mask.data());
     }
     if (is_dynamic) {
       net_launch_dyn(net_blocks[idx], token_length);
@@ -560,7 +659,7 @@ int MiniCPM5::forward_first(std::vector<int> &tokens) {
 }
 
 int MiniCPM5::forward_first_with_kv(std::vector<int> &inputs) {
-  std::vector<int> position_id(MAX_INPUT_LENGTH, 0);
+  std::vector<int> position_id(PREFILL_LEN, 0);
   std::copy(inputs.begin(), inputs.end(), visited_tokens.data());
   auto old_length = history_length;
   token_length = inputs.size();
@@ -643,10 +742,25 @@ int MiniCPM5::forward_next() {
   }
   int32_t position_id = history_length - 1;
   // embedding
-  auto in_mem = net_embed_cache->stages[0].input_mems[0];
-  auto out_mem = net_embed_cache->stages[0].output_mems[0];
-  bm_memcpy_s2d(bm_handle, in_mem, (void *)&cur_token);
-  net_launch(net_embed_cache);
+  bm_device_mem_t out_mem;
+  if (host_embed) {
+    out_mem = net_blocks_cache[0]->stages[0].input_mems[0];
+    bm_memcpy_s2d(bm_handle, out_mem, &embed_table[(size_t)cur_token * embed_dim]);
+  } else if (net_embed_cache) {
+    auto in_mem = net_embed_cache->stages[0].input_mems[0];
+    out_mem = net_embed_cache->stages[0].output_mems[0];
+    bm_memcpy_s2d(bm_handle, in_mem, (void *)&cur_token);
+    net_launch(net_embed_cache);
+  } else {
+    // one-token padded buffer; row 0 of the output is the token embedding
+    static std::vector<int> emb_tokens;
+    if (emb_tokens.empty()) emb_tokens.assign(MAX_INPUT_LENGTH, 0);
+    emb_tokens[0] = cur_token;
+    auto in_mem = net_embed->stages[0].input_mems[0];
+    out_mem = net_embed->stages[0].output_mems[0];
+    bm_memcpy_s2d(bm_handle, in_mem, (void *)emb_tokens.data());
+    net_launch(net_embed);
+  }
 
   // blocks
   int token_offset = (token_length - 1) * kv_bytes;
