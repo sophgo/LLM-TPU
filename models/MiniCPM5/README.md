@@ -4,6 +4,13 @@ This project deploys [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM
 
 This document covers how to compile the bmodels and how to run them in the CV84X6/BM1684X environment.
 
+The following pre-compiled model is available for direct download:
+```bash
+pip3 install dfss
+# MiniCPM5-15B-A2.5B AWQ int4 (w4f16), seq 2048 dynamic, CV84X6 4 cores, 8.65 GB
+python3 -m dfss --url=open@sophgo.com:/ext_model_information/LLM/LLM-TPU/minicpm5-15b-a2.5b-awq_w4f16_seq2048_cv84x6_4core_dynamic_20261224_190009.bmodel
+```
+
 ## MiniCPM5-15B-A2.5B (MoE)
 
 ### Model
