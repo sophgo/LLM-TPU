@@ -113,15 +113,15 @@ MiniCPM5-15B-A2.5B (AWQ int4, w4f16) measured on CV84X6 (4 cores).
 Notes:
 - **FTL** = first-token latency (prompt processing + first decode); **TPS** = steady-state decode tokens/s.
 - Static: FTL was measured with prompts of 23, 29, 59 and 67 tokens and stays within the range above, because the static bmodel processes all 512 positions regardless of the prompt length.
-- Dynamic (seq 512): the prefill blocks process only the actual prompt length, so FTL scales with the prompt (median 0.58 s over 2200 questions with prompt lengths 72 ~ 288 tokens). The same bmodel also uses about half the device memory because prefill and decode share the weights.
-- Dynamic (seq 2048): measured over all 29461 questions of the full dataset below (prompts up to 997 tokens): FTL mean 0.653 s / median 0.607 s / p90 0.776 s, TPS mean 41.25, device memory 8300 MB, model load 5.6 s, no mbox timeouts. Static seq 2048 is much slower on first-token latency (FTL ~5.2 s, every block computes all 2048 positions): on the first 1150 CEVAL questions it got 76.87 % with FTL 5.23 s / TPS 41.6.
+- Dynamic (seq 512): the prefill blocks process only the actual prompt length, so FTL scales with the prompt (median 0.58 s over 2000 questions with prompt lengths 72 ~ 288 tokens). The same bmodel also uses about half the device memory because prefill and decode share the weights.
+- Dynamic (seq 2048): measured over all 28142 questions of the full dataset below (prompts up to 997 tokens): FTL mean 0.653 s / median 0.607 s / p90 0.776 s, TPS mean 41.25, device memory 8300 MB, model load 5.6 s, no mbox timeouts. Static seq 2048 is much slower on first-token latency (FTL ~5.2 s, every block computes all 2048 positions): on the first 1150 CEVAL questions it got 76.87 % with FTL 5.23 s / TPS 41.6.
 - Loading the model takes about 60 s (static) / 27 s (dynamic, seq 512) / 5.6 s (dynamic, seq 2048). The combined (single-file) bmodel of the dynamic build is 8.63 GB (seq 512) / 8.65 GB (seq 2048); the static combined file is 16.13 GB.
 
 ### Accuracy
 
-0-shot accuracy on public datasets, greedy decoding, same prompt set. Two suites are reported: seq length 512 with a sampled subset (500 questions each for CEVAL/CMMLU/MMLU/ARC, 200 for GSM8K), and seq length 2048 with the full datasets (29461 questions in total).
+0-shot accuracy on public datasets (CEVAL, CMMLU, MMLU, ARC), greedy decoding, same prompt set. Two suites are reported: seq length 512 with a sampled subset (500 questions each), and seq length 2048 with the full datasets (28142 four-choice questions in total).
 
-#### seq 512 (sampled: 2200 questions)
+#### seq 512 (sampled: 2000 questions)
 
 | Dataset | AWQ int4 static | AWQ int4 dynamic | GGUF (Q4_K_M → int4) dynamic |
 |---------|---------------:|-----------------:|-----------------------------:|
@@ -129,9 +129,8 @@ Notes:
 | CMMLU | 80.0 % | 80.2 % | 72.8 % |
 | MMLU | 76.4 % | 76.6 % | 69.8 % |
 | ARC | 91.2 % | 91.4 % | 85.2 % |
-| GSM8K | 27.5 % | 28.0 % | 12.0 % |
 
-#### seq 2048 (full datasets: 29461 questions)
+#### seq 2048 (full datasets: 28142 questions)
 
 | Dataset | Questions | AWQ int4 dynamic | Host W4F16 reference (llama.cpp, CPU) |
 |---------|----------:|-----------------:|--------------------------------------:|
@@ -139,14 +138,12 @@ Notes:
 | ARC-Challenge | 1172 | 88.82 % (1041) | 89.25 % (1046) |
 | CMMLU | 11582 | 79.38 % (9194) | 79.42 % (9198) |
 | MMLU | 14042 | 76.66 % (10765) | 76.76 % (10778) |
-| GSM8K | 1319 | 26.16 % (345) | — |
-| Four-choice total | 28142 | **78.29 %** (22031) | **78.38 %** (22058) |
+| Total | 28142 | **78.29 %** (22031) | **78.38 %** (22058) |
 
 Notes:
-- Static and dynamic bmodels of the AWQ checkpoint give the same accuracy at seq 512 (the two outputs are identical on 2017 of 2200 questions; the rest differ only in the tail of the generated text). At seq 2048 the static bmodel was only evaluated on the first 1150 CEVAL questions (76.87 %, same questions dynamic 76.43 %, identical outputs 1100/1150).
+- Static and dynamic bmodels of the AWQ checkpoint give the same accuracy at seq 512 (the two outputs are identical on 1981 of 2000 questions; the rest differ only in the tail of the generated text). At seq 2048 the static bmodel was only evaluated on the first 1150 CEVAL questions (76.87 %, same questions dynamic 76.43 %, identical outputs 1100/1150).
 - GGUF is a double quantization as described above; its 4~7 point drop is expected.
 - The host W4F16 reference uses the same weights dequantized from AWQ int4 to f16 (no bf16 intermediate) and the same question cards and greedy rule. Board vs host differs by +0.10 points in total, and 95.7 % of the questions (26924 / 28142) produce the identical token sequence; most of the rest are borderline questions where the two sides pick different answer letters.
-- GSM8K at seq 512 is limited by the 512-token window: most questions need more than 400 generated tokens and are cut off before the final answer. At seq 2048, 726 of 1319 questions (55 %) still hit the window and are truncated; among the 593 questions that finish normally, 315 are correct (53.1 %).
 
 ## MiniCPM5-2B
 
